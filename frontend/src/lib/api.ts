@@ -1,6 +1,8 @@
 // Client for the LedgerSync API. Paths are relative so every request goes through the
 // Next.js rewrite in next.config.ts: no CORS and no hardcoded host.
 
+import { signedOut } from './auth.ts'
+
 export interface Issue {
   code: string
   message: string
@@ -81,6 +83,7 @@ export interface Transaction {
   total_accepted?: string | null     // the difference from its document's total a person said to leave as it is
   superseded_by?: string | null      // the decision that replaced it with other rows
   decision_ids?: string[]            // the decisions that changed it
+  remembered_by?: number | null      // set by the API: the client's memory that coded it (Forget this)
 }
 
 export interface AnalyzeResult {
@@ -164,6 +167,12 @@ export async function request<T>(path: string, init: RequestInit = {}, timeoutMs
 }
 
 export async function errorFrom(res: Response): Promise<ApiError> {
+  const error = await readError(res)
+  if (error.code === 'not_signed_in') signedOut()
+  return error
+}
+
+async function readError(res: Response): Promise<ApiError> {
   let detail: unknown
   try {
     detail = (await res.json()).detail

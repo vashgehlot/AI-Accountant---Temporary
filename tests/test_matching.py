@@ -96,7 +96,8 @@ from helpers import row as helper_row
 from ledgersync.checks import booked, issue, normalise
 from ledgersync.evidence_rules import document_rule
 from ledgersync.matching import match
-from ledgersync.models import BusinessSettings, Direction, Issue, Transaction
+from ledgersync.memory import payee_key
+from ledgersync.models import BusinessSettings, ClosedPeriod, Direction, Issue, Memory, Transaction
 from ledgersync.posting import journal_for, trial_balance
 
 SETTINGS = BusinessSettings()
@@ -1231,12 +1232,63 @@ def test_the_card_side_is_recoded_when_the_bank_side_says_so():
     assert "Recoded from" in note.message and "booked once" in note.message
 
 
-def test_a_line_coded_to_another_of_the_clients_accounts_is_not_recoded():
-    # Both sides on own accounts but not each other's: not this case, nothing changes.
+def test_a_line_coded_to_the_wrong_one_of_the_clients_accounts_pairs_with_the_side_that_shows_it():
+    # The card's statement shows the payment in from the bank; the bank shows the same amount leaving the same day,
+    # coded to savings. It is the card's payment: paired, and the bank's line recoded to the card (3D Planning's Tide
+    # 8746 paid the Amex card three times, coded to the other Tide account).
     out, into = _card_payoff(bank_account="1210")
     ready = {tx.document_ref: tx for tx in normalise_and_match(
         [out, into], HELPER_SETTINGS.model_copy(update={"bank_accounts": ("1200", "1210", "1240")}))}
-    assert ready["dd"].account_code == "1210" and ready["pay"].recorded_by is None
+    assert ready["dd"].account_code == "1240" and ready["pay"].recorded_by.ref == "dd"
+    assert "Recoded from" in only_issue(ready["dd"], "transfer").message
+
+
+THREE_BANKS = HELPER_SETTINGS.model_copy(update={"bank_accounts": ("1200", "1210", "1211")})
+
+
+def _line(bank_account, direction, gross, date, account, ref, description="Transfer"):
+    return helper_row(direction=direction, gross=Decimal(gross), account_code=account, bank_account=bank_account,
+                      document_type="statement", description=description, document_ref=ref, date=date)
+
+
+def test_both_sides_of_a_transfer_coded_to_the_wrong_one_of_the_clients_accounts_are_paired():
+    # 4 Green 1 Red: £75,000 from the current account to savings; the savings line "Funds deposited / Own Account" was
+    # coded to the investment account, so neither side paired and savings ended £137,000 above its statement.
+    out = _line("1200", "out", "75000.00", dt.date(2024, 12, 11), "1210", "a", "Savings account")
+    into = _line("1210", "in", "75000.00", dt.date(2024, 12, 11), "1211", "b", "Funds deposited")
+    ready = {tx.document_ref: tx for tx in normalise_and_match([out, into], THREE_BANKS)}
+    assert ready["b"].account_code == "1200" and ready["b"].recorded_by.ref == "a"
+    tb = trial_balance([out, into], THREE_BANKS)
+    assert (net(tb, "1200"), net(tb, "1210"), net(tb, "1211")) == (Decimal("-75000.00"), Decimal("75000.00"), 0)
+
+
+def test_a_transfer_neither_side_of_which_names_the_other_is_paired_by_its_two_statements():
+    # 4 Green 1 Red: £15,033 from the current account to the Tide investment account, both lines coded to savings.
+    out = _line("1200", "out", "15033.00", dt.date(2025, 5, 20), "1210", "a", "Tide Investments account")
+    into = _line("1211", "in", "15033.00", dt.date(2025, 5, 20), "1210", "b", "Tide Investments account")
+    ready = {tx.document_ref: tx for tx in normalise_and_match([out, into], THREE_BANKS)}
+    assert (ready["a"].account_code, ready["b"].account_code, ready["b"].recorded_by.ref) == ("1211", "1200", "a")
+    tb = trial_balance([out, into], THREE_BANKS)
+    assert (net(tb, "1200"), net(tb, "1210"), net(tb, "1211")) == (Decimal("-15033.00"), 0, Decimal("15033.00"))
+
+
+def test_a_transfer_the_other_accounts_statements_never_show_is_held_and_asked_about():
+    # 3D Planning's Amex card was paid off by its sister companies; the card's lines were coded as payments from Tide
+    # 5333, whose own statement shows no such payment, and Tide 5333 ended £49,367 below its statement.
+    other = _line("1200", "out", "35.00", dt.date(2024, 4, 2), "7502", "x", "TROOLI LTD")
+    card = _line("1240", "in", "1321.86", dt.date(2024, 4, 10), "1200", "c", "PAYMENT RECEIVED - THANK YOU")
+    ready = {tx.document_ref: tx for tx in normalise_and_match([other, card], BANK_AND_CARD)}
+    assert ready["c"].account_code == "9998"
+    found = only_issue(ready["c"], "transfer_unmatched")
+    assert found.severity == "warning" and "Bank Current Account" in found.message
+    tb = trial_balance([other, card], BANK_AND_CARD)
+    assert (net(tb, "1200"), net(tb, "9998")) == (Decimal("-35.00"), Decimal("-1321.86"))
+
+
+def test_a_transfer_to_an_account_whose_statements_arent_in_stays_a_transfer():
+    out = _line("1200", "out", "5000.00", dt.date(2026, 1, 1), "1210", "a", "To savings")
+    [ready] = normalise_and_match([out], TWO_BANKS)
+    assert ready.account_code == "1210" and not [i for i in ready.issues if i.code == "transfer_unmatched"]
 
 
 def test_a_transfer_for_a_client_with_one_account_is_not_paired():
@@ -1252,6 +1304,177 @@ def test_a_card_payment_paired_with_its_receipt_is_booked_against_the_card():
     settings = HELPER_SETTINGS.model_copy(update={"bank_accounts": ("1200", "1240")})
     tb = trial_balance([receipt, card], settings)
     assert net(tb, "1240") == Decimal("-24.00") and net(tb, "1200") == Decimal("0")
+
+
+# ─── A line that names one of the client's own account numbers ─────────────────
+
+# Green Courier's banks, as the client names them: 1200 "NatWest current 40332209", 1201 "NatWest current 47456272",
+# 1202 "RBS invoice finance (Facflow)", 1210 "NatWest reserve 16600193", 1240 "NatWest OneCard credit card".
+GREEN_COURIER = HELPER_SETTINGS.model_copy(update={
+    "bank_accounts": ("1200", "1201", "1202", "1210", "1240"),
+    "bank_numbers": {"1200": ("40332209",), "1201": ("47456272",), "1210": ("16600193",)}})
+ADVANCE = "->504110/40332209/GBP/C 28202875"   # the invoice-finance account's advance to the current account
+
+
+def test_a_line_naming_one_of_the_clients_account_numbers_is_a_transfer_to_it():
+    # Green Courier: the model coded 181 of these advances to the reserve account or the other current account, and the
+    # current account's side to Loans; nothing paired them, and £1,359,088.92 went to Suspense.
+    advance = _line("1202", "out", "16000.00", dt.date(2023, 4, 3), "1210", "adv", ADVANCE)
+    arrived = _line("1200", "in", "16000.00", dt.date(2023, 4, 3), "2300", "rbs",
+                    "RBS INVOICE FINANC RBS INVOICE FINANC FP 03/04/23 1244 151244237355410")
+    ready = {tx.document_ref: tx for tx in normalise_and_match([advance, arrived], GREEN_COURIER)}
+    assert (ready["adv"].account_code, ready["rbs"].account_code) == ("1200", "1202")
+    assert ready["rbs"].recorded_by.ref == "adv"
+    found = only_issue(ready["adv"], "named_account")
+    assert (found.severity, found.message) == ("info", "Recoded from Bank Deposit Account to Bank Current Account: the "
+                                                       "line names its account number 40332209.")
+    assert not [i for tx in ready.values() for i in tx.issues if i.code == "transfer_unmatched"]
+    tb = trial_balance([advance, arrived], GREEN_COURIER)
+    assert (net(tb, "2300"), net(tb, "1210"), net(tb, "9998")) == (0, 0, 0)
+    assert (net(tb, "1200"), net(tb, "1202")) == (Decimal("16000.00"), Decimal("-16000.00"))
+
+
+def test_a_line_the_reader_put_in_suspense_that_names_an_account_is_a_transfer_to_it():
+    # Two of Green Courier's advances were read as unclear: the line names where the money went, so it is clear.
+    unclear = _line("1202", "out", "946.22", dt.date(2023, 9, 8), "9998", "adv", "->504110/40332209/GBP/C 34479521")
+    unclear = unclear.model_copy(update={"issues": [issue("account_unclear", "Account unclear: put in Suspense. "
+                                                                             "Choose one.")]})
+    [ready] = normalise_and_match([unclear], GREEN_COURIER)
+    assert ready.account_code == "1200" and not [i for i in ready.issues if i.code == "account_unclear"]
+    assert only_issue(ready, "named_account").message.startswith("Recoded from Suspense to Bank Current Account")
+
+
+def test_a_line_naming_its_own_account_or_two_accounts_is_left_alone():
+    own = _line("1200", "out", "28.35", dt.date(2023, 4, 28), "7901", "own", "31MAR A/C 40332209")
+    both = _line("1202", "out", "500.00", dt.date(2023, 4, 3), "1210", "both", "40332209 TO 47456272")
+    ready = {tx.document_ref: tx for tx in normalise_and_match([own, both], GREEN_COURIER)}
+    assert (ready["own"].account_code, ready["both"].account_code) == ("7901", "1210")
+    assert not [i for tx in ready.values() for i in tx.issues if i.code == "named_account"]
+
+
+def test_a_line_a_person_coded_is_left_alone_though_it_names_an_account():
+    chosen = _line("1202", "out", "16000.00", dt.date(2023, 4, 3), "7501", "adv", ADVANCE)
+    [ready] = normalise_and_match([chosen.model_copy(update={"account_chosen": True})], GREEN_COURIER)
+    assert ready.account_code == "7501" and not [i for i in ready.issues if i.code == "named_account"]
+
+
+def test_a_card_number_doesnt_name_an_account():
+    # Whole numbers only: the card's number 5569510000000000 doesn't name an account whose number is 55695100.
+    settings = GREEN_COURIER.model_copy(update={"bank_numbers": {"1200": ("40332209",), "1201": ("55695100",)}})
+    pay = _line("1200", "out", "5000.00", dt.date(2023, 5, 20), "1240", "card", "NATWEST ONECARD 5569510000000000")
+    [ready] = normalise_and_match([pay], settings)
+    assert ready.account_code == "1240" and not [i for i in ready.issues if i.code == "named_account"]
+
+
+def test_a_line_naming_an_account_whose_statement_doesnt_show_it_says_what_it_names():
+    # The current account's statement shows money coming in, but not this advance: held, and the question says what
+    # the line names, not what the model read it as.
+    advance = _line("1202", "out", "16000.00", dt.date(2023, 4, 3), "1210", "adv", ADVANCE)
+    sale = _line("1200", "in", "250.00", dt.date(2023, 4, 3), "4000", "sale", "WORLDPAY 0304 14846223")
+    ready = {tx.document_ref: tx for tx in normalise_and_match([advance, sale], GREEN_COURIER)}
+    assert ready["adv"].account_code == "9998"
+    found = only_issue(ready["adv"], "transfer_unmatched")
+    assert (found.severity, found.message) == (
+        "warning", "The line names the account number 40332209 of Bank Current Account, but no Bank Current Account "
+                   "statement shows it coming in: where did it go? Held in Suspense until that is known.")
+
+
+# ─── A transfer read as to or from the wrong one of the client's accounts ───────
+
+# Green Courier's two current accounts (1200, 1201) and its invoice-finance account (1202), each statement in.
+CURRENT_AND_FINANCE = HELPER_SETTINGS.model_copy(update={"business_name": "The Green Courier Ltd",
+                                                         "bank_accounts": ("1200", "1201", "1202")})
+
+
+def _from_the_wrong_account(*others):
+    """Green Courier's current account (1200) paying its invoice-finance account (1202): the line in, on 1202, read as
+    from the other current account (1201), and the line out, on 1200, read as a loan; and a line of 1201's that has
+    nothing to do with it (money goes out of 1201, but not this)."""
+    return [_line("1202", "in", "159.68", dt.date(2023, 8, 4), "1201", "in", "THE GREEN COURIER FROM GR 73862185"),
+            _line("1200", "out", "159.68", dt.date(2023, 8, 4), "2300", "out", "THE GREEN COURIER"),
+            _line("1201", "out", "35.00", dt.date(2023, 8, 1), "7502", "x", "TROOLI LTD"), *others]
+
+
+def test_a_transfer_read_as_from_the_wrong_account_pairs_with_the_account_that_shows_it():
+    # Green Courier: 28 times, £16,921.97 in all, the line in was held in Suspense (1201's statement doesn't show it)
+    # and the current account's line out stayed on Loans; no account number on either line says where it went.
+    lines = _from_the_wrong_account()
+    ready = {tx.document_ref: tx for tx in normalise_and_match(lines, CURRENT_AND_FINANCE)}
+    assert (ready["in"].account_code, ready["out"].account_code) == ("1200", "1202")
+    assert ready["in"].recorded_by.ref == "out" and booked(ready["out"]) and not booked(ready["in"])
+    found = only_issue(ready["in"], "transfer")
+    assert (found.severity, found.message) == (
+        "info", "Recoded from Bank Current Account 2 to Bank Current Account: no Bank Current Account 2 statement shows "
+                "it, and Bank Current Account's shows the same amount moving the other way on 4 Aug 2023. The other "
+                "side of THE GREEN COURIER on 4 Aug 2023: booked once, from that line.")
+    found = only_issue(ready["out"], "transfer")
+    assert (found.severity, found.message) == (
+        "info", "Recoded from Loans to Bank Current Account 3: it moves money between the client's accounts, as the "
+                "Bank Current Account 3 statement shows on 4 Aug 2023.")
+    assert not [i for tx in ready.values() for i in tx.issues if i.code == "transfer_unmatched"]
+    tb = trial_balance(lines, CURRENT_AND_FINANCE)
+    assert (net(tb, "2300"), net(tb, "9998"), net(tb, "1201")) == (0, 0, Decimal("-35.00"))
+    assert (net(tb, "1200"), net(tb, "1202")) == (Decimal("-159.68"), Decimal("159.68"))
+
+
+def test_two_candidates_leave_the_line_held():
+    # Two lines on the current account could be the other side: nothing says which, so neither moves.
+    twin = _line("1200", "out", "159.68", dt.date(2023, 8, 4), "2300", "twin", "THE GREEN COURIER")
+    ready = {tx.document_ref: tx for tx in normalise_and_match(_from_the_wrong_account(twin), CURRENT_AND_FINANCE)}
+    assert ready["in"].account_code == "9998" and only_issue(ready["in"], "transfer_unmatched").severity == "warning"
+    assert (ready["out"].account_code, ready["twin"].account_code) == ("2300", "2300")
+    assert not [i for tx in ready.values() for i in tx.issues if i.code == "transfer"]
+
+
+def test_a_person_coded_other_side_stays():
+    into, out, other = _from_the_wrong_account()
+    lines = [into, out.model_copy(update={"account_chosen": True}), other]
+    ready = {tx.document_ref: tx for tx in normalise_and_match(lines, CURRENT_AND_FINANCE)}
+    assert (ready["out"].account_code, ready["in"].account_code) == ("2300", "9998")
+    assert only_issue(ready["in"], "transfer_unmatched").severity == "warning"
+
+
+def test_a_transfer_from_an_account_whose_statements_arent_in_isnt_moved_to_another():
+    # Nothing says the money didn't come from 1201 (W10): the line stays as read, and so does the current account's.
+    into, out, _ = _from_the_wrong_account()
+    ready = {tx.document_ref: tx for tx in normalise_and_match([into, out], CURRENT_AND_FINANCE)}
+    assert (ready["in"].account_code, ready["out"].account_code) == ("1201", "2300")
+
+
+@pytest.mark.parametrize("wording, paired", [("THE GREEN COURIER", True), ("TRF TO FACFLOW 0408", True),
+                                             ("ACME SUPPLIES LTD", False), ("GREEN GROCERS LTD", False)])
+def test_the_other_side_must_say_it_moves_the_clients_own_money(wording, paired):
+    # The line on the third account may be a sale or a supplier's payment of the same amount that day: it is the
+    # transfer's other side only when it carries the client's own name or says it is a transfer.
+    into, out, other = _from_the_wrong_account()
+    lines = [into, out.model_copy(update={"description": wording}), other]
+    ready = {tx.document_ref: tx for tx in normalise_and_match(lines, CURRENT_AND_FINANCE)}
+    assert (ready["in"].account_code, ready["out"].account_code) == (("1200", "1202") if paired else ("9998", "2300"))
+
+
+def test_two_lines_that_one_other_side_could_pair_leave_both_held():
+    into, out, other = _from_the_wrong_account()
+    twin = into.model_copy(update={"document_ref": "twin", "date": dt.date(2023, 8, 5)})
+    ready = {tx.document_ref: tx for tx in normalise_and_match([into, twin, out, other], CURRENT_AND_FINANCE)}
+    assert [ready[ref].account_code for ref in ("in", "twin", "out")] == ["9998", "9998", "2300"]
+
+
+def test_a_line_said_apart_or_linked_isnt_taken_for_the_other_side():
+    into, out, other = _from_the_wrong_account()
+    said_apart = match([normalise(tx, CURRENT_AND_FINANCE) for tx in (into, out, other)], CURRENT_AND_FINANCE,
+                       apart=[{1}, {0}, set()])
+    assert (said_apart[0].account_code, said_apart[1].account_code) == ("9998", "2300")
+    linked = normalise_and_match([into, out.model_copy(update={"link": ["bill"]}), other], CURRENT_AND_FINANCE)
+    assert (linked[0].account_code, linked[1].account_code) == ("9998", "2300")
+
+
+def test_a_line_naming_its_accounts_number_isnt_moved_to_another():
+    # The number is the money's own record of where it went (W16), whatever another statement shows.
+    settings = CURRENT_AND_FINANCE.model_copy(update={"bank_numbers": {"1201": ("47456272",)}})
+    into, out, other = _from_the_wrong_account()
+    into = into.model_copy(update={"description": "THE GREEN COURIER FROM 47456272"})
+    ready = {tx.document_ref: tx for tx in normalise_and_match([into, out, other], settings)}
+    assert (ready["in"].account_code, ready["out"].account_code) == ("9998", "2300")
 
 
 # ─── Rows a decision left out of the books ─────────────────────────────────────
@@ -1341,11 +1564,29 @@ def _payout_line():
                        account_code="1250", document_type="statement", counterparty="Stripe Payments UK")
 
 
-def test_a_payout_with_no_report_asks_for_it():
+def test_a_payout_with_no_report_is_booked_to_sales_and_asks_for_it():
+    # The user's ruling (1 Dec 2026): a payout is income as received, not held off the profit and loss (3D Planning's
+    # £54k of Houzz Pro payouts, JEN C's Stripe payouts). The report, when it comes, splits out the fees and refunds.
     [line] = match([normalise(_payout_line(), SETTINGS)], SETTINGS)
     [found] = [i for i in line.issues if i.code == "payout_report"]
-    assert found.message == ("A Stripe payout is sales less Stripe's fees and refunds: upload the Stripe payout "
-                             "report for 15 Oct 2026, so they are booked. Held in Payment Processor Clearing until then.")
+    assert line.account_code == "4000"
+    assert found.message == ("A Stripe payout is sales less Stripe's fees and refunds: booked to Sales as received. "
+                             "Upload the Stripe payout report for 15 Oct 2026, so its fees and refunds are booked.")
+    tb = trial_balance([_payout_line()], SETTINGS)
+    assert (net(tb, "4000"), net(tb, "1250"), net(tb, "1200")) == (Decimal("-1163.10"), 0, Decimal("1163.10"))
+
+
+def test_money_back_from_a_marketplace_for_what_was_just_bought_there_is_a_refund_not_a_payout():
+    # Avanti's Amazon order of £31.99, refunded nine days later: the refund went to Payment Processor Clearing as if
+    # Avanti sold on Amazon. It cancels the purchase, as a returned direct debit does.
+    bought = bank("31.99", "2025-04-29", "Amazon", "a", account="9998", description="AMAZON UK* ZL65X8H CD 9627",
+                  issues=[issue("account_unclear", "Account unclear: put in Suspense. Choose one.")])
+    back = bank("31.99", "2025-05-08", "Amazon", "b", direction="in", account="1250",
+                description="AMAZON UK* ZL65X8H CD 9627")
+    bought, back = matched(bought, back)
+    assert back.account_code == bought.account_code == "9998"
+    assert [c for c, _ in codes(back)] == ["reversed"] and "reversed" in [c for c, _ in codes(bought)]
+    assert "payout_report" not in [c for c, _ in codes(back)]
 
 
 def test_the_payout_report_books_the_sales_and_fees_and_clears_the_payout():
@@ -1679,7 +1920,7 @@ def test_a_direct_debit_returned_unpaid_cancels_the_payment_it_reverses():
     again = bank("210.00", "2026-05-12", "British Gas", "c", account="7201")
     first, back, again = matched(first, back, again)
     assert codes(first) == codes(back) == [("reversed", "info")] and codes(again) == []
-    assert document_rule(first, SETTINGS).action == "book" and document_rule(again, SETTINGS).action == "hold"
+    assert (document_rule(first, SETTINGS).wanted, document_rule(again, SETTINGS).wanted) == (None, "receipt_or_invoice")
 
 
 def test_a_payment_of_the_exact_amount_days_after_an_invoice_from_a_like_name_pays_it():
@@ -2347,3 +2588,457 @@ def test_a_receipt_for_more_than_the_customer_owes_keeps_its_account():
     _, back = matched(_lowther(), bank("6000.00", "2024-03-20", "Lowther Interiors Ltd", direction="in",
                                        account="4000"))
     assert back.account_code == "4000"
+
+
+def test_a_statement_that_comes_back_to_a_balance_books_both_lines_that_reach_it():
+    # Green red ltd's working sheet, 13 Dec 2024: £900 out, the same £900 back, then £900 out to the solicitor. Both
+    # payments leave £27,516.06: one file printed both, so neither is a copy of the other.
+    lines = [bank("900.00", "2024-12-13", "Longcroft SPV 1 Ltd", "a", balance=Decimal("27516.06")),
+             bank("900.00", "2024-12-13", "LONGCROFT SPV 1 LTD", "b", direction="in", balance=Decimal("28416.06")),
+             bank("900.00", "2024-12-13", "Sarah-Jane Whelpton", "c", balance=Decimal("27516.06"))]
+    assert [t.copy_of for t in matched_from(lines, [7, 7, 7])] == [None, None, None]
+    later = bank("900.00", "2024-12-13", "Longcroft SPV 1 Ltd", "d", balance=Decimal("27516.06"))
+    *_, again = matched_from([*lines, later], [7, 7, 7, 8])   # the same line on an overlapping statement
+    assert again.copy_of is not None and codes(again) == [("duplicate_document", "info")]
+
+
+# ─── HMRC: which tax a payment is ──────────────────────────────────────────────
+# HMRC takes VAT into "HMRC VAT", and corporation tax and PAYE into HMRC Shipley or Cumbernauld (GOV.UK's bank details
+# pages); "Accounts Office" is PAYE's. 3AM-AN's £21,560.69 to HMRC Shipley was booked as VAT: it was the corporation
+# tax owed when the year began (£21,600.75).
+
+def _hmrc(gross, text, account, **kw):
+    kw = {"counterparty": "HMRC", **kw}
+    return helper_row(gross=Decimal(gross), account_code=account, bank_account="1200", document_type="statement",
+                      description=text, document_ref="h", date=dt.date(2025, 12, 2), **kw)
+
+
+def test_a_payment_to_hmrc_shipley_is_never_vat_and_pays_the_tax_owed_it_is_nearest():
+    settings = HELPER_SETTINGS.model_copy(update={"taxes_owed_at_start": {"2320": Decimal("21600.75"),
+                                                                          "2202": Decimal("3871.81")}})
+    [ready] = normalise_and_match([_hmrc("21560.69", "Sent money to HMRC Shipley", "2202")], settings)
+    assert ready.account_code == "2320"
+    assert "Corporation Tax" in only_issue(ready, "hmrc_account").message
+
+
+def test_a_payment_to_hmrc_shipley_read_as_vat_that_no_tax_owed_explains_is_asked_about():
+    [ready] = normalise_and_match([_hmrc("1117.00", "Sent money to HMRC Shipley", "2202")], HELPER_SETTINGS)
+    assert ready.account_code == "9998"
+    assert only_issue(ready, "hmrc_which_tax").severity == "warning"
+
+
+def test_a_payment_to_hmrcs_accounts_office_is_paye():
+    # Avanti's "HMRC - ACCOUNTS OF[FICE]" £1,117 was read as corporation tax; the accountant had it as PAYE.
+    [ready] = normalise_and_match([_hmrc("1117.00", "HMRC - ACCOUNTS OF 300000001668711959", "2320")], HELPER_SETTINGS)
+    assert ready.account_code == "2210" and only_issue(ready, "hmrc_account").severity == "info"
+
+
+def test_a_vat_payment_to_hmrc_vat_stays_vat():
+    [ready] = normalise_and_match([_hmrc("4236.43", "Sent money to HMRC VAT", "2202")], HELPER_SETTINGS)
+    assert ready.account_code == "2202" and not [i for i in ready.issues if i.code.startswith("hmrc")]
+
+
+def test_a_client_that_is_not_vat_registered_has_no_vat_to_pay():
+    # 2102 Commodities isn't VAT registered; its "To Tax" transfer of £400 was booked to VAT Liability.
+    settings = HELPER_SETTINGS.model_copy(update={"vat_registered": False})
+    [ready] = normalise_and_match([_hmrc("400.00", "To Tax", "2202")], settings)
+    assert ready.account_code == "9998" and only_issue(ready, "not_vat_registered").severity == "warning"
+
+
+def test_money_in_read_as_shares_issued_is_held_and_asked_about():
+    # 4 Green 1 Red: £131,659 from "ABDULLAH M / ref: START UP" was booked as share capital; the client said it was a
+    # loan from a private investor. Shares are issued by the company, which a bank line can't show.
+    line = helper_row(direction="in", gross=Decimal("50000.00"), account_code="3000", bank_account="1200",
+                      document_type="statement", description="ABDULLAH M / ref: START UP", counterparty="Abdullah M",
+                      document_ref="s", date=dt.date(2024, 12, 11))
+    [ready] = normalise_and_match([line], HELPER_SETTINGS)
+    assert ready.account_code == "9998" and only_issue(ready, "shares_unconfirmed").severity == "warning"
+    [chosen] = normalise_and_match([line.model_copy(update={"account_chosen": True})], HELPER_SETTINGS)
+    assert chosen.account_code == "3000"   # a person said it is shares
+
+
+def test_a_payment_to_hmrc_shipley_read_as_paye_pays_the_corporation_tax_it_fits():
+    # The second run of 3AM-AN read the same £21,560.69 as PAYE: the rule goes by what was owed, whatever the guess.
+    settings = HELPER_SETTINGS.model_copy(update={"taxes_owed_at_start": {"2320": Decimal("21600.75"),
+                                                                          "2210": Decimal("1015.20")}})
+    [ready] = normalise_and_match([_hmrc("21560.69", "Sent money to HMRC Shipley", "2210")], settings)
+    assert ready.account_code == "2320" and only_issue(ready, "hmrc_account").severity == "info"
+    [small] = normalise_and_match([_hmrc("117.71", "Sent money to HMRC Shipley", "2210")], settings)
+    assert small.account_code == "2210" and not [i for i in small.issues if i.code.startswith("hmrc")]   # fits neither
+
+
+# Green Courier pays HMRC by direct debit, a reference its bank's export spoilt: nothing on the line says which tax.
+NDDS = "HMRC NDDS 1.07416e+17"
+
+
+def test_an_hmrc_payment_naming_no_tax_is_asked_about():
+    # The model booked 14 of them (£106k) mostly to PAYE; the accountant had them as VAT and corporation tax.
+    [ready] = normalise_and_match([_hmrc("8411.37", NDDS, "2210")], HELPER_SETTINGS)
+    assert ready.account_code == "9998"
+    found = only_issue(ready, "hmrc_which_tax")
+    assert (found.severity, found.message) == (
+        "warning", "Read as PAYE and National Insurance, but the line doesn't say which of HMRC's taxes it pays: VAT, "
+                   "corporation tax or PAYE? Held in Suspense until that is known.")
+
+
+def test_an_hmrc_payment_naming_no_tax_that_the_owed_tax_pins_is_booked_there():
+    settings = HELPER_SETTINGS.model_copy(update={"taxes_owed_at_start": {"2202": Decimal("15046.82"),
+                                                                          "2320": Decimal("44000.98")}})
+    [ready] = normalise_and_match([_hmrc("15046.82", NDDS, "2210")], settings)
+    assert ready.account_code == "2202"
+    found = only_issue(ready, "hmrc_account")
+    assert (found.severity, found.message) == (
+        "info", "Recoded from PAYE and National Insurance to VAT Liability: the line doesn't say which of HMRC's taxes "
+                "it pays, and £15,046.82 of VAT Liability was owed when the year began.")
+    [already] = normalise_and_match([_hmrc("15046.82", NDDS, "2202")], settings)   # read as the tax it pins
+    assert already.account_code == "2202"
+    assert only_issue(already, "hmrc_account").message.startswith("Booked to VAT Liability: the line doesn't say")
+
+
+def test_an_hmrc_payment_naming_no_tax_isnt_asked_about_vat_the_client_doesnt_pay():
+    # A client that isn't VAT registered pays HMRC corporation tax or PAYE; one read as VAT is asked as W12 asks.
+    settings = HELPER_SETTINGS.model_copy(update={"vat_registered": False})
+    [ready] = normalise_and_match([_hmrc("8411.37", NDDS, "2210")], settings)
+    assert ready.account_code == "9998" and only_issue(ready, "hmrc_which_tax").message == (
+        "Read as PAYE and National Insurance, but the line doesn't say which of HMRC's taxes it pays: corporation tax "
+        "or PAYE? Held in Suspense until that is known.")
+    [vat] = normalise_and_match([_hmrc("8411.37", NDDS, "2202")], settings)
+    assert vat.account_code == "9998" and only_issue(vat, "not_vat_registered").severity == "warning"
+    assert not [i for i in vat.issues if i.code == "hmrc_which_tax"]
+
+
+@pytest.mark.parametrize("text, account", [("HMRC VAT 123456789", "2202"), ("HMRC PAYE 0624", "2210"),
+                                           ("HMRC NIC", "2210"), ("HMRC COTAX", "2320"),
+                                           ("HMRC CORPORATION TAX", "2320"),
+                                           ("HMRC NDDS 1234567890A00101A", "2320"),   # its payment reference
+                                           ("HMRC CORP TAX", "2320"), ("HMRC CORPN TAX", "2320"),
+                                           ("HMRC CORPTAX", "2320"), ("HMRC C/TAX", "2320"), ("HMRC CTAX", "2320"),
+                                           ("HMRC CORPORATION  TAX", "2320"), ("HMRC NAT INS", "2210"),
+                                           ("HMRC SELF ASSESSMEN", "2210"),   # cut short by the bank
+                                           ("HMRC CIS", "2210"), ("HMRC P.A.Y.E", "2210"), ("HMRC VATDD", "2202")])
+def test_an_hmrc_payment_naming_its_tax_is_left_as_read(text, account):
+    [ready] = normalise_and_match([_hmrc("2000.00", text, account)], HELPER_SETTINGS)
+    assert ready.account_code == account and not [i for i in ready.issues if i.code.startswith("hmrc")]
+
+
+@pytest.mark.parametrize("text", [NDDS, "Paid to HMRC SDDS", "HMRC TPS CD 9627", "HMRC ETMP CD 9635"])
+def test_an_hmrc_payment_worded_only_by_how_it_was_paid_names_no_tax(text):
+    [ready] = normalise_and_match([_hmrc("190.14", text, "2210")], HELPER_SETTINGS)
+    assert ready.account_code == "9998" and only_issue(ready, "hmrc_which_tax").severity == "warning"
+
+
+def test_an_hmrc_payment_naming_no_tax_that_two_owed_taxes_fit_is_asked_about():
+    settings = HELPER_SETTINGS.model_copy(update={"taxes_owed_at_start": {"2202": Decimal("15046.82"),
+                                                                          "2320": Decimal("15030.00")}})
+    [ready] = normalise_and_match([_hmrc("15046.82", NDDS, "2210")], settings)
+    assert ready.account_code == "9998" and only_issue(ready, "hmrc_which_tax").severity == "warning"
+
+
+def test_a_payment_to_hmrc_shipley_quoting_its_corporation_tax_reference_stays_corporation_tax():
+    # The reference says which tax it is, whatever the owed amounts would say.
+    settings = HELPER_SETTINGS.model_copy(update={"taxes_owed_at_start": {"2210": Decimal("21560.69")}})
+    [ready] = normalise_and_match([_hmrc("21560.69", "Sent money to HMRC Shipley 1234567890A00101A", "2320")], settings)
+    assert ready.account_code == "2320" and not [i for i in ready.issues if i.code.startswith("hmrc")]
+
+
+def test_an_opening_balance_pins_only_its_first_payment():
+    # A balance owed when the first year began is paid once: a later payment of the same amount is another tax's.
+    settings = HELPER_SETTINGS.model_copy(update={"taxes_owed_at_start": {"2202": Decimal("15046.82")}})
+    first = _hmrc("15046.82", NDDS, "2210")
+    later = first.model_copy(update={"date": dt.date(2026, 1, 5), "document_ref": "later"})
+    ready = {tx.document_ref: tx for tx in normalise_and_match([later, first], settings)}
+    assert ready["h"].account_code == "2202" and only_issue(ready["h"], "hmrc_account").severity == "info"
+    assert ready["later"].account_code == "9998" and only_issue(ready["later"], "hmrc_which_tax").severity == "warning"
+
+
+def test_an_opening_balance_pins_only_its_first_payment_to_hmrc_shipley():
+    # W11 alike: a later payment that fits the balance is left as read when read as corporation tax or PAYE, and
+    # asked about when read as VAT.
+    settings = HELPER_SETTINGS.model_copy(update={"taxes_owed_at_start": {"2320": Decimal("21600.75")}})
+    first = _hmrc("21560.69", "Sent money to HMRC Shipley", "2202")
+    vat = first.model_copy(update={"date": dt.date(2026, 2, 2), "document_ref": "vat"})
+    paye = first.model_copy(update={"date": dt.date(2026, 3, 2), "document_ref": "paye", "account_code": "2210"})
+    ready = {tx.document_ref: tx for tx in normalise_and_match([paye, vat, first], settings)}
+    assert ready["h"].account_code == "2320" and only_issue(ready["h"], "hmrc_account").severity == "info"
+    assert ready["vat"].account_code == "9998" and only_issue(ready["vat"], "hmrc_which_tax").severity == "warning"
+    assert ready["paye"].account_code == "2210" and not [i for i in ready["paye"].issues if i.code.startswith("hmrc")]
+
+
+def test_an_opening_balance_doesnt_pin_a_payment_after_the_first_year():
+    settings = HELPER_SETTINGS.model_copy(update={"taxes_owed_at_start": {"2202": Decimal("15046.82")},
+                                                  "books_start": dt.date(2024, 12, 1),
+                                                  "first_year_end": dt.date(2025, 11, 30)})
+    [ready] = normalise_and_match([_hmrc("15046.82", NDDS, "2210")], settings)   # dated 2 Dec 2025: the second year
+    assert ready.account_code == "9998" and only_issue(ready, "hmrc_which_tax").severity == "warning"
+
+
+# Green Courier's current account and card, as the client names them.
+ONECARD = BANK_AND_CARD.model_copy(update={"bank_names": {"1200": "NatWest current 40332209",
+                                                         "1240": "NatWest OneCard credit card"}})
+
+
+def test_a_transfer_to_an_account_whose_statement_shows_nothing_coming_in_stays_a_transfer():
+    # Green Courier's card sheet lists only its spending, no payments in: it can't say a repayment from the bank
+    # didn't arrive, so the bank's repayment, which names the card, stays a transfer to the card.
+    spend = _line("1240", "out", "52.10", dt.date(2023, 5, 2), "7300", "s", "SHELL")
+    repay = _line("1200", "out", "5000.00", dt.date(2023, 5, 20), "1240", "r", "NATWEST ONECARD")
+    ready = {tx.document_ref: tx for tx in normalise_and_match([spend, repay], ONECARD)}
+    assert ready["r"].account_code == "1240" and not [i for i in ready["r"].issues if i.code == "transfer_unmatched"]
+
+
+def _onecard():
+    """Green Courier's card sheet, its spending and a refund from a shop; the current account's repayment of the card,
+    and an American Express merchant fee the model coded to the card."""
+    return [_line("1240", "out", "52.10", dt.date(2023, 5, 2), "7300", "s", "SHELL"),
+            _line("1240", "in", "164.45", dt.date(2023, 5, 15), "8201", "f", "Dropbox 715Z6DWTT9N8 db.tt/cchelp IRL"),
+            _line("1200", "out", "5000.00", dt.date(2023, 5, 20), "1240", "r", "NATWEST ONECARD 5569510000000000"),
+            _line("1200", "out", "7.93", dt.date(2023, 5, 18), "1240", "amex", "AMERICAN EXPRESS P PA43686426")]
+
+
+def test_a_card_whose_statement_shows_only_refunds_keeps_the_banks_payment_as_a_transfer_when_it_names_the_card():
+    # Green Courier's card sheet lists 20 refunds but no repayment: a refund is a shop's money, not the bank's, so it
+    # can't say the bank's 12 repayments didn't arrive, and they had all gone to Suspense. A line that doesn't name the
+    # card (11 Amex merchant fees the model coded to it) is still asked about.
+    ready = {tx.document_ref: tx for tx in normalise_and_match(_onecard(), ONECARD)}
+    assert ready["r"].account_code == "1240" and not [i for i in ready["r"].issues if i.code == "transfer_unmatched"]
+    assert ready["amex"].account_code == "9998" and only_issue(ready["amex"], "transfer_unmatched").severity == "warning"
+    assert net(trial_balance(_onecard(), ONECARD), "9998") == Decimal("7.93")
+
+
+def test_a_card_named_only_credit_card_keeps_no_payment_to_it_as_a_transfer():
+    # A name of only the words any card's has can't be named by a line: both are asked about, as before.
+    settings = ONECARD.model_copy(update={"bank_names": {"1200": "Current account", "1240": "Credit card"}})
+    ready = {tx.document_ref: tx for tx in normalise_and_match(_onecard(), settings)}
+    assert (ready["r"].account_code, ready["amex"].account_code) == ("9998", "9998")
+    assert only_issue(ready["r"], "transfer_unmatched").severity == "warning"
+
+
+def test_a_payment_to_a_card_whose_statements_arent_in_stays_a_transfer():
+    # As W10 has it for any account: with no card statement in, nothing says the money didn't arrive.
+    amex = _line("1200", "out", "7.93", dt.date(2023, 5, 18), "1240", "amex", "AMERICAN EXPRESS P PA43686426")
+    [ready] = normalise_and_match([amex], ONECARD)
+    assert ready.account_code == "1240" and not [i for i in ready.issues if i.code == "transfer_unmatched"]
+
+
+@pytest.mark.parametrize("account, description", [("9998", "PAYMENT RECEIVED - THANK YOU"),   # worded as a repayment
+                                                  ("1200", "FROM NATWEST CURRENT")])         # coded as one
+def test_a_card_whose_statement_shows_repayments_still_asks_about_one_it_lacks(account, description):
+    paid = _line("1240", "in", "3000.00", dt.date(2023, 4, 20), account, "p", description)
+    ready = {tx.document_ref: tx for tx in normalise_and_match([*_onecard(), paid], ONECARD)}
+    assert ready["r"].account_code == "9998"   # though it names the card
+    assert only_issue(ready["r"], "transfer_unmatched").severity == "warning"
+
+
+@pytest.mark.parametrize("card, description", [("Barclaycard", "BARCLAYCARD MERCHANT SERVICES"),
+                                               ("NatWest credit card", "NATWEST LOAN 00123456")])
+def test_a_line_worded_as_a_fee_or_a_loan_doesnt_name_the_card(card, description):
+    # A card's bank sells merchant services and loans too: a line worded as one isn't the card's repayment, though
+    # it holds the card's name, and is asked about.
+    settings = ONECARD.model_copy(update={"bank_names": {"1200": "Current account", "1240": card}})
+    fee = _line("1200", "out", "42.50", dt.date(2023, 5, 19), "1240", "fee", description)
+    ready = {tx.document_ref: tx for tx in normalise_and_match([*_onecard(), fee], settings)}
+    assert ready["fee"].account_code == "9998" and only_issue(ready["fee"], "transfer_unmatched").severity == "warning"
+
+
+def test_a_line_holding_the_cards_number_names_it():
+    # A card whose name holds only the words any card's has is named by the account number its name holds.
+    settings = ONECARD.model_copy(update={"bank_names": {"1200": "Current account", "1240": "Credit card 55695100"},
+                                          "bank_numbers": {"1240": ("55695100",)}})
+    repay = _line("1200", "out", "5000.00", dt.date(2023, 5, 20), "1240", "r", "CARD REPAYMENT 55695100")
+    ready = {tx.document_ref: tx for tx in normalise_and_match([*_onecard()[:2], repay], settings)}
+    assert ready["r"].account_code == "1240" and not [i for i in ready["r"].issues if i.code == "transfer_unmatched"]
+
+
+# ─── The client's coding memories ──────────────────────────────────────────────
+# A rule a person made by saying "Always": the client's bank and card lines that match it are coded as it says on every
+# recalculation, after the transfers both statements show and before the other rules. Nothing is written to the rows.
+
+def _memory(account, payee="", words=(), id=1, made_at="2026-11-12T09:30:00+00:00") -> Memory:
+    return Memory(id=id, payee=payee_key(payee), words=words, account_code=account, made_by="a@firm.test",
+                  made_at=made_at, how="correction")
+
+
+def _remembering(*memories: Memory, settings: BusinessSettings = HELPER_SETTINGS) -> BusinessSettings:
+    return settings.model_copy(update={"memories": memories})
+
+
+def _trooli(**changes) -> Transaction:
+    """3D Planning's broadband, out of the current account, read as postage."""
+    return helper_row(**{**dict(gross=Decimal("35.00"), account_code="7501", bank_account="1200",
+                                document_type="statement", description="TROOLI LTD / ref: TROOLI-9000528",
+                                counterparty="TROOLI LTD", document_ref="t", date=dt.date(2026, 4, 2)), **changes})
+
+
+def test_a_memory_codes_a_line_the_model_coded_otherwise():
+    settings = _remembering(_memory("7502", payee="TROOLI LTD", id=7))
+    [ready] = normalise_and_match([_trooli()], settings)
+    assert (ready.account_code, ready.remembered_by) == ("7502", 7)
+    found = only_issue(ready, "remembered")
+    assert (found.severity, found.message) == ("info", "Coded as you said on 12 Nov 2026: TROOLI → Telephone and "
+                                                       "Internet.")
+    tb = trial_balance([_trooli()], settings)
+    assert (net(tb, "7501"), net(tb, "7502")) == (0, Decimal("35.00"))
+    [already] = normalise_and_match([_trooli(account_code="7502")], settings)   # read as the memory says: it says so
+    assert already.remembered_by == 7 and only_issue(already, "remembered").severity == "info"
+    [as_read] = normalise_and_match([_trooli()], HELPER_SETTINGS)   # the memory forgotten: the line is as read
+    assert (as_read.account_code, as_read.remembered_by) == ("7501", None)
+
+
+def test_a_memory_codes_a_line_the_reader_put_in_suspense():
+    unclear = _trooli(account_code="9998", issues=[issue("account_unclear", "Account unclear: put in Suspense. "
+                                                                            "Choose one.")])
+    [ready] = normalise_and_match([unclear], _remembering(_memory("7502", payee="TROOLI LTD")))
+    assert ready.account_code == "7502" and not [i for i in ready.issues if i.code == "account_unclear"]
+
+
+def test_a_memory_leaves_a_line_a_person_coded():
+    [ready] = normalise_and_match([_trooli(account_chosen=True)], _remembering(_memory("7502", payee="TROOLI LTD")))
+    assert (ready.account_code, ready.remembered_by) == ("7501", None)
+    assert not [i for i in ready.issues if i.code == "remembered"]
+
+
+def test_a_memory_doesnt_pull_a_real_transfer_out_of_its_pair():
+    # 3D Planning's Amex was paid off by Tide and by its sister companies, every repayment worded alike: an Always on a
+    # sister company's repayment is a keyword memory that matches Tide's too.
+    settings = _remembering(_memory("2330", words=("payment", "received")), settings=BANK_AND_CARD)
+    out, into = _card_payoff()
+    ready = {tx.document_ref: tx for tx in normalise_and_match([out, into], settings)}
+    assert ready["pay"].recorded_by.ref == "dd" and ready["pay"].remembered_by is None
+    remembered, as_read = trial_balance([out, into], settings), trial_balance([out, into], BANK_AND_CARD)
+    assert [net(remembered, code) for code in ("1200", "1240", "2330")] == [net(as_read, "1200"),
+                                                                            net(as_read, "1240"), 0]
+    sister = _line("1240", "in", "500.00", dt.date(2023, 5, 10), "1200", "sister", "Payment received - thank you")
+    ready = {tx.document_ref: tx for tx in normalise_and_match([out, into, sister], settings)}
+    assert ready["sister"].account_code == "2330" and ready["sister"].recorded_by is None
+
+
+def test_a_memory_doesnt_recode_a_line_that_names_one_of_the_clients_accounts():
+    # The account number a line names is the money's own record of where it went: it comes before the memories, as a
+    # transfer both statements show does, even when the other statement's side isn't found.
+    settings = _remembering(_memory("2300", words=("504110",)), settings=GREEN_COURIER)
+    [ready] = normalise_and_match([_line("1202", "out", "16000.00", dt.date(2023, 4, 3), "1210", "adv", ADVANCE)],
+                                  settings)
+    assert (ready.account_code, ready.remembered_by) == ("1200", None)
+
+
+def test_a_memory_doesnt_recode_a_line_already_on_the_account_it_names():
+    # Final review M2: only a line _named_accounts recoded was kept from the memories; one the reader had put on the
+    # account it names already (here, with the current account's side not read) was taken by the memory.
+    settings = _remembering(_memory("2300", words=("504110",)), settings=GREEN_COURIER)
+    [ready] = normalise_and_match([_line("1202", "out", "16000.00", dt.date(2023, 4, 3), "1200", "adv", ADVANCE)],
+                                  settings)
+    assert (ready.account_code, ready.remembered_by) == ("1200", None)
+    # Naming only its own account's number says nothing of where the money went: the memory codes it.
+    own = _line("1200", "out", "28.35", dt.date(2023, 4, 28), "7901", "own", "504110 A/C 40332209")
+    [ready] = normalise_and_match([own], settings)
+    assert (ready.account_code, ready.remembered_by) == ("2300", 1)
+
+
+def test_the_most_specific_memory_codes_the_line():
+    # Green red ltd: TRAVIS PERKINS is repairs, but a line mentioning LONGCROFT is the sister company's, though the
+    # TRAVIS PERKINS rule is newer; D SMALLMAN is a subcontractor, but his roof work was repairs.
+    settings = _remembering(_memory("7800", payee="TRAVIS PERKINS", id=1, made_at="2026-11-20T09:00:00+00:00"),
+                            _memory("2330", words=("longcroft",), id=2),
+                            _memory("5000", payee="D SMALLMAN", id=3, made_at="2026-11-20T09:00:00+00:00"),
+                            _memory("7800", payee="D SMALLMAN", words=("roof",), id=4))
+    lines = [_line("1200", "out", "240.00", dt.date(2026, 4, 3), "7504", "site", "TRAVIS PERKINS LONGCROFT"),
+             _line("1200", "out", "60.00", dt.date(2026, 4, 4), "7504", "shop", "TRAVIS PERKINS"),
+             _line("1200", "out", "900.00", dt.date(2026, 4, 5), "7504", "roof", "D SMALLMAN , FLAT 3 ROOF , FP"),
+             _line("1200", "out", "800.00", dt.date(2026, 4, 6), "7504", "flat", "D SMALLMAN , FLAT 3 , FP")]
+    ready = {tx.document_ref: tx for tx in normalise_and_match(lines, settings)}
+    assert [(ready[ref].account_code, ready[ref].remembered_by) for ref in ("site", "shop", "roof", "flat")] == [
+        ("2330", 2), ("7800", 1), ("7800", 4), ("5000", 3)]
+    assert only_issue(ready["site"], "remembered").message == ("Coded as you said on 12 Nov 2026: lines mentioning "
+                                                               "longcroft → Inter-company Loans.")
+    assert only_issue(ready["roof"], "remembered").message == ("Coded as you said on 12 Nov 2026: D SMALLMAN "
+                                                               "mentioning roof → Repairs and Renewals.")
+
+
+def test_a_memory_beats_the_hmrc_and_shares_rules():
+    # A memory's payee is the row's own counterparty, so the HMRC Shipley memory needs a row that says so.
+    # 4 Green 1 Red's "START UP" money was a private investor's loan: once a person says so, it isn't asked again.
+    start_up = helper_row(direction="in", gross=Decimal("50000.00"), account_code="3000", bank_account="1200",
+                          document_type="statement", description="ABDULLAH M / ref: START UP",
+                          counterparty="Abdullah M", document_ref="s", date=dt.date(2024, 12, 11))
+    shipley = _hmrc("1117.00", "Sent money to HMRC Shipley", "2202", counterparty="HMRC Shipley")
+    settings = _remembering(_memory("2300", payee="ABDULLAH M", id=1), _memory("2320", payee="HMRC SHIPLEY", id=2))
+    ready = {tx.document_ref: tx for tx in normalise_and_match([start_up, shipley], settings)}
+    assert ready["s"].account_code == "2300" and not [i for i in ready["s"].issues if i.code == "shares_unconfirmed"]
+    assert ready["h"].account_code == "2320" and not [i for i in ready["h"].issues if i.code == "hmrc_which_tax"]
+
+
+def test_a_memory_replaces_the_question_an_unmatched_transfer_raises():
+    other = _line("1200", "out", "35.00", dt.date(2024, 4, 2), "7502", "x", "TROOLI LTD")
+    card = _line("1240", "in", "1321.86", dt.date(2024, 4, 10), "1200", "c", "PAYMENT RECEIVED")
+    settings = _remembering(_memory("2330", words=("payment", "received")), settings=BANK_AND_CARD)
+    ready = {tx.document_ref: tx for tx in normalise_and_match([other, card], settings)}
+    assert ready["c"].account_code == "2330" and not [i for i in ready["c"].issues if i.code == "transfer_unmatched"]
+    tb = trial_balance([other, card], settings)
+    assert (net(tb, "2330"), net(tb, "9998")) == (Decimal("-1321.86"), 0)
+
+
+def _closed(closed_at: str) -> BusinessSettings:
+    """The helper settings with the year to 31 Mar 2025 closed at closed_at."""
+    return HELPER_SETTINGS.model_copy(update={"closed_years": (
+        ClosedPeriod(start=dt.date(2024, 4, 1), end=dt.date(2025, 3, 31), closed_at=closed_at),)})
+
+
+def test_a_line_in_a_closed_year_isnt_remembered_by_a_memory_made_after_it_closed():
+    settings = _remembering(_memory("7502", payee="TROOLI LTD"), settings=_closed("2026-11-01T10:00:00+00:00"))
+    ready = normalise_and_match([_trooli(date=dt.date(2025, 3, 10), document_ref="a"),
+                                 _trooli(date=dt.date(2025, 3, 31), document_ref="b"),
+                                 _trooli(date=dt.date(2025, 4, 1), document_ref="c")], settings)
+    assert [(tx.account_code, tx.remembered_by) for tx in ready] == [("7501", None), ("7501", None), ("7502", 1)]
+
+
+def test_a_closed_years_lines_are_coded_by_the_memories_in_force_when_it_closed():
+    # Final review C1: a closed year keeps its figures, so its lines are coded as they were when it closed: by a
+    # memory made before it closed even once forgotten, and not by one made after.
+    kept = _memory("7502", payee="TROOLI LTD", id=1, made_at="2026-11-12T09:30:00+00:00").model_copy(
+        update={"forgotten_at": "2026-11-20T09:00:00+00:00"})
+    later = _memory("7504", payee="TROOLI LTD", id=2, made_at="2026-11-18T09:00:00+00:00")
+    settings = _remembering(kept, later, settings=_closed("2026-11-15T12:00:00+00:00"))
+    ready = normalise_and_match([_trooli(date=dt.date(2025, 3, 10), document_ref="closed"),
+                                 _trooli(date=dt.date(2025, 4, 1), document_ref="open")], settings)
+    assert [(tx.account_code, tx.remembered_by) for tx in ready] == [("7502", 1), ("7504", 2)]
+    # A memory forgotten before the year closed coded none of its lines when it closed.
+    gone = kept.model_copy(update={"forgotten_at": "2026-11-14T09:00:00+00:00"})
+    [closed] = normalise_and_match([_trooli(date=dt.date(2025, 3, 10))], _remembering(gone, settings=settings))
+    assert (closed.account_code, closed.remembered_by) == ("7501", None)
+
+
+def test_a_line_another_statement_already_has_keeps_its_note():
+    # Two statements of the account overlap: the line on the second is a copy, not booked, and says so.
+    first, again = _trooli(balance=Decimal("965.00")), _trooli(balance=Decimal("965.00"), document_ref="t2")
+    ready = normalise_and_match([first, again], _remembering(_memory("7502", payee="TROOLI LTD")))
+    assert ready[0].account_code == "7502" and ready[1].copy_of is not None
+    assert only_issue(ready[1], "duplicate_document").severity == "info"
+
+
+def test_a_one_sided_transfer_leaves_a_line_a_person_coded():
+    out, into = _card_payoff()
+    ready = {tx.document_ref: tx for tx in normalise_and_match([out.model_copy(update={"account_chosen": True}),
+                                                                into], BANK_AND_CARD)}
+    assert ready["dd"].account_code == "7501" and ready["pay"].recorded_by is None
+
+
+def test_a_transfer_both_statements_show_isnt_recoded_by_an_hmrc_reference():
+    # Money put by in a tax savings account, the corporation tax reference in its words: the savings statement shows
+    # it arriving, so it is a transfer, not the tax paid.
+    out = _line("1200", "out", "4000.00", dt.date(2026, 1, 5), "1210", "a", "Tax reserve HMRC 1234567890A00101A")
+    into = _line("1210", "in", "4000.00", dt.date(2026, 1, 5), "1200", "b", "From current account")
+    ready = {tx.document_ref: tx for tx in normalise_and_match([out, into], TWO_BANKS)}
+    assert ready["a"].account_code == "1210" and ready["b"].recorded_by.ref == "a"
+    tb = trial_balance([out, into], TWO_BANKS)
+    assert (net(tb, "1200"), net(tb, "1210"), net(tb, "2320")) == (Decimal("-4000.00"), Decimal("4000.00"), 0)
+
+
+def test_a_memory_leaves_the_cash_the_till_summaries_move_to_the_bank():
+    # A till client's cash paid in at the bank is the till's money moving, which the till summaries prove: a memory
+    # that codes lines mentioning cash as sales would count the week's cash sales twice.
+    settings = _remembering(_memory("4000", words=("cash",)), settings=SETTINGS)
+    *_, cash = match([normalise(tx, settings) for tx in _cafe()], settings)
+    assert (cash.account_code, cash.remembered_by) == ("1230", None)
+    assert codes(cash) == [("till_takings", "info")]
+    assert net(trial_balance(_cafe(), settings), "4000") == net(trial_balance(_cafe(), SETTINGS), "4000") == Decimal(
+        "-4100.00")

@@ -29,7 +29,7 @@ from .models import (Direction, VatFigures, BankCheck, BusinessSettings, Client,
                      SavedRow, StatementCheck, Transaction, TrialBalance, Upload, Year, YearSummary)
 from .money import ZERO, VatTreatment, to_money, vat_in_gross
 from .posting import journal_for, matched_rows, summarise
-from .rows import StoredRow, now_iso
+from .rows import StoredRow, now_exact
 from .statements import signed, check_statement
 from .store_mongo import MongoStore
 
@@ -87,6 +87,7 @@ def _typed(opening: OpeningBalances) -> dict[str, Decimal]:
     return {code: balance for code, balance in balances.items() if balance != 0}
 
 
+TAXES = ("2320", "2210", "2202")   # corporation tax, PAYE and NI, VAT owed to HMRC
 NOT_ITEMISED = "Not itemised"
 
 
@@ -119,7 +120,9 @@ class _Books:
 
     @property
     def settings(self) -> BusinessSettings:
-        return settings_for(self.client)
+        # The corporation tax, PAYE and VAT the first year opened owing: an HMRC payment of about that much pays it.
+        owed = {code: -balance for code, balance in _typed(self.opening).items() if code in TAXES and balance < 0}
+        return settings_for(self.client).model_copy(update={"taxes_owed_at_start": owed})
 
     def settings_in(self, n: int) -> BusinessSettings:
         """The client's settings with year n as the accounting period, so a row dated outside it says so."""
@@ -176,6 +179,9 @@ def years_of(store: MongoStore, client_id: int, today: dt.date) -> list[Year]:
 # What a held row says it needs, by DocumentRule.needs.
 HELD = {"receipt_or_invoice": "Held in Suspense: needs its receipt or invoice.",
         "vat_invoice": "Held in Suspense: needs a full VAT invoice."}
+# What a purchase booked without its document says it wants, by DocumentRule.wanted (a VAT-registered client's).
+WANTED = {"receipt_or_invoice": "Booked with no VAT reclaimed: upload its receipt or invoice.",
+          "vat_invoice": "Booked with no VAT reclaimed: upload its full VAT invoice to reclaim the VAT."}
 
 
 def levels_of(store: MongoStore, client_id: int, year_start: dt.date) -> Optional[Levels]:
@@ -232,6 +238,14 @@ def _saved_rows(b: _Books, n: Optional[int]) -> tuple[list[SavedRow], dict[int, 
                     said = (f"Held in Suspense: matched to \"{tx.pays[-1].description}\", which is for a different "
                             "amount. Link it to that document if it pays part of it, or upload its own.")
                 ready[k] = tx.model_copy(update={"issues": [*tx.issues, issue("needs_document", said, "warning")]})
+            elif rule.wanted and "document_wanted" not in tx.accepted:
+                # Booked to its account with no VAT reclaimed, and asked for until it comes (questions._wanted).
+                said = (WANTED[rule.wanted] if settings.vat_registered
+                        else "Booked from the bank line: upload its receipt or invoice for the records.")
+                if tx.paid_against is not None and tx.pays:   # matched, but to a document for another amount
+                    said = (f"Matched to \"{tx.pays[-1].description}\", which is for a different amount: link it to "
+                            "that document if it pays part of it, or upload its own. Booked with no VAT reclaimed.")
+                ready[k] = tx.model_copy(update={"issues": [*tx.issues, issue("document_wanted", said, "warning")]})
             elif rule.waived:
                 ready[k] = tx.model_copy(update={"issues": [*tx.issues, issue("booked_without_document",
                                                                               rule.reason, "info")]})
@@ -250,6 +264,10 @@ def _saved_rows(b: _Books, n: Optional[int]) -> tuple[list[SavedRow], dict[int, 
                     "for it. Get a VAT invoice for this." if vat > 0 else
                     "Booked as the claim shows it, but there is no receipt or invoice for it. Get one for this."),
                     "warning")]})
+            if rule.from_file:   # said, so VAT reclaimed from a bank line alone can always be found again
+                ready[k] = ready[k].model_copy(update={"issues": [*ready[k].issues, issue(
+                    "vat_from_file", f"VAT £{tx.vat_posted:,.2f} reclaimed as the bank file states it, with no "
+                                     "receipt or invoice: keep the supplier's VAT invoice on file.", "info")]})
             if rule.large_no_vat:   # said, so VAT a fuller invoice would show is not lost unnoticed
                 ready[k] = ready[k].model_copy(update={"issues": [*ready[k].issues, issue(
                     "vat_unclaimed", "No VAT reclaimed: the receipt shows none. If VAT was charged, enter it, or add "
@@ -306,10 +324,13 @@ def _saved_rows(b: _Books, n: Optional[int]) -> tuple[list[SavedRow], dict[int, 
     # asked or left by each year's materiality (materiality.decide).
     levels = {p: year_levels(ready, b.placed, b.years, p, b.client.materiality) for p in set(b.placed)}
     ready = decide(ready, b.placed, levels)
-    # The rows each issue is about, from their place in the rows matched to their row ids.
+    # The rows each issue is about, from their place in the rows matched to their row ids. A row is edited when a person
+    # changed it from what was read, or set its account even to the one read (a line a memory codes): either way the
+    # page offers Revert.
     rows = [SavedRow(**{**tx.model_dump(), "issues": [
                          {**i.model_dump(), "related": [b.stored[p].id for p in i.related]} for i in tx.issues]},
-                     id=row.id, upload_id=row.upload_id, edited=row.original is not None, original=row.original)
+                     id=row.id, upload_id=row.upload_id, edited=row.original is not None or row.tx.account_set,
+                     original=row.original)
             for k, (row, tx) in enumerate(zip(b.stored, ready)) if n is None or b.placed[k] == n]
     return rows, checks
 
@@ -907,7 +928,10 @@ def set_opening(store: MongoStore, client_id: int, opening: OpeningBalances) -> 
 
 def close(store: MongoStore, client_id: int, year_start: dt.date) -> Client:
     """Closes the year, after the ones before it, once its trial balance balances: it is locked until reopened,
-    and keeps the balances it closed with for the next year to open with."""
+    and keeps the balances it closed with for the next year to open with. It is stamped with the time its books are
+    read, to the microsecond: the memories in force then are those its balances are worked out with, and those its
+    lines are coded by from then on (memory.Memories)."""
+    closed_at = now_exact()
     b = _books(store, client_id)
     require_active(b.client)
     n = b.index(year_start)
@@ -937,7 +961,7 @@ def close(store: MongoStore, client_id: int, year_start: dt.date) -> Client:
                            f"tax {'is' if count == 1 else 'are'} still open: answer {'it' if count == 1 else 'them'} "
                            f"or accept the row{'' if count == 1 else 's'} before the year is closed. {open_facts[0]}"
                            f"{'' if count == 1 else f' (and {count - 1} more)'}")
-    return store.close_year(client_id, ClosedYear(start=year.start, end=year.end, closed_at=now_iso(),
+    return store.close_year(client_id, ClosedYear(start=year.start, end=year.end, closed_at=closed_at,
                                                   closing=_balances(tb),
                                                   rules=DOCUMENT_RULES, shares=list(_shares(b.client))))
 

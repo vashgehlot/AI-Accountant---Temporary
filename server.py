@@ -4,18 +4,20 @@ import hashlib
 import io
 import logging
 import threading
+import time
 from collections import Counter
 from contextlib import asynccontextmanager
 from typing import Optional
 from urllib.parse import quote
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, Header, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel
 
 from ledgersync.materiality import Levels
-from ledgersync import (accounts, adapter, books, demo, intake, ledger, ledger_book, pipeline, posting, questions,
-                        resolutions, reviews, undo, upkeep)
+from ledgersync import (accounts, adapter, auth, books, demo, intake, ledger, ledger_book, pipeline, posting, questions,
+                        remembering, resolutions, reviews, undo, upkeep)
 from ledgersync.agent.tools import AgentDeps, upload_texts
 from ledgersync.agent.chat import AnswerResult, Chat, ChatFile, NewThread, ThreadDetail, ThreadPatch
 from ledgersync.blobs import BlobStore, GridFSBlobStore
@@ -23,18 +25,27 @@ from ledgersync.accounts import choosable
 from ledgersync.checks import long_date, normalise
 from ledgersync.config import Settings
 from ledgersync.errors import (InvalidInput, LedgerSyncError, NotFound, RefusedRequest, SameFile, StorageError,
-                               UnreadableFile)
+                               TooManyAttempts, UnreadableFile, WrongCredentials)
 from ledgersync.extractor import TransactionExtractor
 from ledgersync.model_client import ModelClient
 from ledgersync.jobs import JobStore
 from ledgersync.matching import match
 from ledgersync.models import (AnalysisResult, BankCheck, BusinessSettings, BusinessType, ChangeDraft, ChatThread,
-                               Client,
+                               Client, Direction,
                                ClientFields, ClientPatch, ClientSummary, Decision, InvoiceSummary, Ledger,
-                               LedgerRequest, ManualUpload, VatFigures, OpeningBalances, PostedTrialBalance, Question, ReviewDetail, RowPatch,
+                               LedgerRequest, ManualUpload, Memory, MemoryDraft, MemoryPreview, MemoryView, VatFigures,
+                               OpeningBalances, PostedTrialBalance, Question, RememberOffer, ReviewDetail, RowPatch,
                                TransactionList, TrialBalance, UploadPatch, Year, YearSummary)
 from ledgersync.questions import Answer
 from ledgersync.store_mongo import MongoStore
+
+NOT_SIGNED_IN = {"detail": {"code": "not_signed_in", "message": "Sign in to use Super Accountant."}}
+
+
+class SignIn(BaseModel):
+    username: str
+    password: str
+
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -58,6 +69,11 @@ def create_app(settings: Optional[Settings] = None, *, model_client=None, store:
     accountant chat's model as chat_model (OPENROUTER_MODEL, the one that reads the files, otherwise)."""
     settings = settings or Settings.from_env()
     configure_logging(settings.log_level)
+    auth.check_settings(settings)   # half-set credentials or a short secret: refuse to start rather than run open
+    if not settings.auth_required:
+        logging.getLogger("ledgersync").warning(
+            "Sign-in is off: set LEDGERSYNC_AUTH_USERNAME and LEDGERSYNC_AUTH_PASSWORD before this API is reachable "
+            "from the internet.")
     model_client = model_client or ModelClient(settings)
     owns_store = store is None   # a store handed in stays open for whoever made it
     if store is None:
@@ -112,6 +128,18 @@ def create_app(settings: Optional[Settings] = None, *, model_client=None, store:
 
     app.add_middleware(ReadsClientOnce)
 
+    @app.middleware("http")
+    async def signed_in_only(request: Request, call_next):
+        """With sign-in on, an /api request without a valid session cookie is answered 401 before any route runs
+        (health and signing in and out excepted). Answered here, not raised: a middleware's exception would not reach
+        the LedgerSyncError handler."""
+        path = request.url.path
+        if (not settings.auth_required or request.method == "OPTIONS" or not path.startswith("/api/")
+                or path in auth.PUBLIC_PATHS
+                or auth.token_valid(settings, request.cookies.get(auth.COOKIE), time.time())):
+            return await call_next(request)
+        return JSONResponse(status_code=401, content=NOT_SIGNED_IN)
+
     @app.exception_handler(LedgerSyncError)
     async def ledgersync_error(request: Request, exc: LedgerSyncError):
         return JSONResponse(status_code=exc.status_code,
@@ -152,6 +180,42 @@ def create_app(settings: Optional[Settings] = None, *, model_client=None, store:
             "demo": settings.demo,   # LEDGERSYNC_DEMO=1: POST /api/demo/reset puts the demo client back
         }
 
+    # ─── Sign-in ───────────────────────────────────────────────────────────────
+
+    throttle = auth.LoginThrottle()
+
+    def signed_in(request: Request) -> bool:
+        return not settings.auth_required or auth.token_valid(settings, request.cookies.get(auth.COOKIE), time.time())
+
+    @app.get("/api/auth/session")
+    def session(request: Request):
+        """Whether the pages need to sign in, and whether this browser has."""
+        return {"auth_required": settings.auth_required, "signed_in": signed_in(request)}
+
+    @app.post("/api/auth/login", status_code=204)
+    def login(body: SignIn, request: Request, x_ledgersync: Optional[str] = Header(None)):
+        """Checks the pair and, when it matches, hands the browser a session cookie it can't read from a script."""
+        if not x_ledgersync:
+            raise RefusedRequest("Signing in is taken from the Super Accountant pages only: the X-LedgerSync header "
+                                 "is missing.")
+        if not throttle.allowed():
+            raise TooManyAttempts("Too many wrong attempts. Wait 15 minutes and try again.")
+        if not auth.credentials_match(settings, body.username, body.password):
+            throttle.failed()
+            raise WrongCredentials("That username and password don't match.")
+        throttle.succeeded()
+        response = Response(status_code=204)
+        https = request.headers.get("x-forwarded-proto", request.url.scheme).split(",")[0].strip() == "https"
+        response.set_cookie(auth.COOKIE, auth.make_token(settings, time.time()), max_age=settings.session_days * 86400,
+                            path="/", httponly=True, samesite="lax", secure=https)
+        return response
+
+    @app.post("/api/auth/logout", status_code=204)
+    def logout():
+        response = Response(status_code=204)
+        response.delete_cookie(auth.COOKIE, path="/", httponly=True, samesite="lax")
+        return response
+
     def changed(client_id: int, kind: str, summary: str, *, actor: str = "user", year_start: Optional[dt.date] = None,
                 row_ids=(), upload_id: Optional[int] = None, before: Optional[dict] = None,
                 after: Optional[dict] = None, settle: bool = True, in_chat: bool = False) -> None:
@@ -191,12 +255,14 @@ def create_app(settings: Optional[Settings] = None, *, model_client=None, store:
         if client is None:
             reader, rules = extractor, BusinessSettings(business_name=settings.business_name)
         else:
-            rules = ledger.settings_for(client)
+            # the firm's own fees are the firm's setting, the same for every client
+            rules = ledger.settings_for(client).model_copy(update={"firm_fees": settings.firm_fee_names})
             codes = ledger.bank_codes(client)
             own = bank_account or (codes[0] if len(codes) == 1 else None)
             reader = TransactionExtractor(model_client, business_name=client.name, business_type=client.business_type,
                                           bank_codes=ledger.bank_choices(client, own or rules.bank_account),
-                                          owners=ledger.owners_of(client))
+                                          owners=ledger.owners_of(client),
+                                          related_companies=tuple(client.related_companies))
         extraction = pipeline.analyze(item, reader, ctx, name=name, account=own)
         # What the file prints, when it has a text layer; an image or a scanned PDF has none to check a total against.
         printed = item.text if item.data is None else pipeline.pdf_text(item.data) if item.kind == "pdf" else None
@@ -697,18 +763,24 @@ def create_app(settings: Optional[Settings] = None, *, model_client=None, store:
 
     @app.get("/api/clients/{client_id}/reviews", response_model=list[ReviewDetail])
     def client_reviews(client_id: int, year_start: Optional[dt.date] = None):
-        """The client's background reviews, newest first, each with its decisions and its questions."""
+        """The client's background reviews, newest first, each with its decisions and its questions. What a review did
+        or asked about rows deleted with their document is left out, and so is a run about those rows alone; the log
+        keeps them (reviews.as_the_books_stand)."""
         store.get_client(client_id)
         records = chat.records
         applied = records.applied_suggestions(client_id)
         runs = records.reviews(client_id, year_start=year_start)
         decisions = {d.id: d for d in records.decisions_by_ids(client_id, [i for r in runs for i in r.decision_ids])}
         asked = {q.id: q for q in records.questions_by_ids(client_id, [i for r in runs for i in r.question_ids])}
+        kept = {r.id for r in store.rows(client_id)}
         found = []
         for run in runs:
-            mine = [decisions[i] for i in run.decision_ids if i in decisions]
-            found.append(ReviewDetail(**run.model_dump(), decisions=mine,
-                                      questions=[asked[i] for i in run.question_ids if i in asked],
+            standing = reviews.as_the_books_stand(run, [decisions[i] for i in run.decision_ids if i in decisions],
+                                                  [asked[i] for i in run.question_ids if i in asked], kept)
+            if standing is None:
+                continue
+            mine, theirs = standing
+            found.append(ReviewDetail(**run.model_dump(), decisions=mine, questions=theirs,
                                       applied={d.id: applied[d.id] for d in mine if d.id in applied}))
         return found
 
@@ -761,6 +833,56 @@ def create_app(settings: Optional[Settings] = None, *, model_client=None, store:
         if asked is None or asked.client_id != client_id:
             raise NotFound("This question was not found.")
         return chat.answer_with_document(client, asked.year_start, question_id, sent_file(file))
+
+    # ─── A client's coding memory (design of 2026-12-02) ────────────────────────
+
+    @app.get("/api/clients/{client_id}/rows/{row_id}/remember", response_model=RememberOffer)
+    def remember_offer(client_id: int, row_id: int, account_code: str, words: Optional[list[str]] = Query(None)):
+        """What "Always" would do for a bank or card line a person coded to account_code, narrowed by words
+        (remembering.offer): asked by the pages after the change, so they can offer Always / Just this once."""
+        return remembering.offer(store, client_id, row_id, account_code, tuple(words or ()))
+
+    @app.get("/api/clients/{client_id}/memories/preview", response_model=MemoryPreview)
+    def preview_memory(client_id: int, account_code: str, payee: str = "", words: Optional[list[str]] = Query(None),
+                       direction: Optional[Direction] = None, replaces: Optional[int] = None,
+                       bank_account: Optional[str] = None):
+        """What a memory made by hand would do before it is kept (remembering.preview): the open-year lines it would
+        recode and the memories whose lines those are. Read-only: the list's form shows it, then saves on a second
+        press. bank_account: the bank or card whose lines alone it codes, if the form names one."""
+        return remembering.preview(store, client_id, MemoryDraft(
+            payee=payee, words=tuple(words or ()), direction=direction, account_code=account_code, how="by_hand",
+            replaces=replaces, bank_account=bank_account or None))
+
+    @app.get("/api/clients/{client_id}/years/{start}/memories", response_model=list[MemoryView])
+    def year_memories(client_id: int, start: dt.date):
+        return remembering.views(store, client_id, start)
+
+    @app.post("/api/clients/{client_id}/memories", response_model=Memory)
+    def make_memory(client_id: int, draft: MemoryDraft, after: BackgroundTasks,
+                    x_ledgersync: Optional[str] = Header(None)):
+        """Keeps a memory a person asked for; answered once it is saved, then logged, and every open year settled
+        with it (a memory codes lines of all of them, so the change is the whole client's: no year_start). One shared
+        sign-in names no person, so its maker is "user", as the change log has it."""
+        from_our_pages(x_ledgersync)
+        made = remembering.make(store, client_id, draft.model_copy(update={"made_by": "user"}))
+        after.add_task(changed, client_id, "memory_made",
+                       remembering.summary("Remembered", made, remembering.bank_names(store, client_id)),
+                       row_ids=[made.from_row] if made.from_row is not None else [],
+                       before={"replaces": made.replaces} if made.replaces is not None else None,
+                       after=made.model_dump(mode="json"))
+        return made
+
+    @app.delete("/api/clients/{client_id}/memories/{memory_id}", response_model=Memory)
+    def forget_memory(client_id: int, memory_id: int, after: BackgroundTasks,
+                      x_ledgersync: Optional[str] = Header(None)):
+        """Forgets a memory: its lines go back to the model's coding as every open year is settled again."""
+        from_our_pages(x_ledgersync)
+        gone = remembering.forget(store, client_id, memory_id)
+        after.add_task(changed, client_id, "memory_forgotten",
+                       remembering.summary("Forgot", gone, remembering.bank_names(store, client_id)),
+                       before=gone.model_dump(mode="json", exclude={"forgotten_at"}),
+                       after={"forgotten_at": gone.forgotten_at})
+        return gone
 
     @app.get("/api/clients/{client_id}/years/{start}/posted-trial-balance", response_model=PostedTrialBalance)
     def posted_trial_balance(client_id: int, start: dt.date):

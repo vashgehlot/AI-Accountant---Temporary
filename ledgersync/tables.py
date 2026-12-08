@@ -12,6 +12,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Literal, Optional
 
 from .accounts import BANK_SLOTS
+from .money import PENNY, VatTreatment, vat_in_gross
 
 HEADER_ROWS = 15   # the heading row is among a file's first lines: a bank's account details may come before it
 
@@ -34,8 +35,15 @@ ROLES: dict[str, tuple[str, ...]] = {
     "id": ("balancetransactionid", "transactionid", "id"),
     "customer": ("customername", "customer"),
     "sign": ("debitcredit", "creditdebit", "drcr", "crdr", "dc", "cd", "debitorcredit", "indicator"),
+    # What the client or the bookkeeper wrote about a line on a working sheet: a hint for its coding, not its text.
+    "note": ("note", "notes", "clientnote", "clientnotes", "comment", "comments", "remarks", "notesandtags"),
+    # A working sheet's VAT: on what was paid (input), on what came in (output), either, or only whether there is any.
+    "vat_out": ("input", "inputvat", "purchasevat", "vatonpurchases"),
+    "vat_in": ("output", "outputvat", "salesvat", "vatonsales"),
+    "vat": ("vat", "vatamount"),
+    "vat_flag": ("vatnovat", "vatornovat", "vatstatus"),
 }
-_SEVERAL = {"description"}   # roles whose columns are all kept, joined in file order
+_SEVERAL = {"description", "note"}   # roles whose columns are all kept, joined in file order
 
 _DATE_FORMATS = ("%d/%m/%Y", "%d/%m/%y", "%d-%m-%Y", "%d-%m-%y", "%d.%m.%Y", "%d %b %Y", "%d %B %Y", "%d-%b-%Y",
                  "%d-%b-%y", "%d %b %y", "%Y-%m-%d")
@@ -114,6 +122,11 @@ def parse_amount(cell: str) -> Optional[Decimal]:
         return None
 
 
+def _only_numbers(row: list[str]) -> bool:
+    filled = [cell for cell in row if cell]
+    return bool(filled) and all(parse_amount(cell) is not None for cell in filled)
+
+
 def _cells(text: str) -> list[list[str]]:
     delimiter = "\t" if "\t" in text else ","
     return [[c.strip() for c in row] for row in csv.reader(io.StringIO(text), delimiter=delimiter)]
@@ -140,8 +153,8 @@ def parse(text: str) -> Optional[Table]:
         if any(row[n] and parse_amount(row[n]) is None for n in money):
             return None
         if not row[date_at]:
-            if _NOT_A_LINE.search(" ".join(row)):
-                continue   # a total or a balance line: not a transaction
+            if _NOT_A_LINE.search(" ".join(row)) or _only_numbers(row):
+                continue   # a total or a balance line (a working sheet's sums carry no word): not a transaction
             return None
         rows.append(row)
     if rows and parse_date([row[date_at] for row in rows]) is None:
@@ -164,6 +177,8 @@ class Line:
     balance: Optional[Decimal]
     currency: str
     kind: Optional[str]   # what the type column says (BP, DD, TRF), if the file has one
+    note: str = ""        # what the file's note columns say of the line, joined with " · "; "" when none do
+    vat: Optional[Decimal] = None   # the VAT the file states for the line (a working sheet's), None when it states none
 
 
 @dataclass(frozen=True)
@@ -193,6 +208,69 @@ def _chain(signed: list[Decimal], balances: list[Optional[Decimal]]) -> bool:
                 checked += 1
             last = balance
     return checked > 0
+
+
+def _put_back(candidate: list[int], dates: list[dt.date], signed: dict[int, Decimal],
+              balances: list[Optional[Decimal]], budget: int = 20000) -> Optional[list[list[int]]]:
+    """Orders of the candidate's lines, the days kept but each day's lines in any order, in which each line's signed
+    amount takes the balance before it to its own: one for each opening balance that works (none, one, or more: not
+    certain). Orders within a day that start from the same balance book the same lines the same way, and end at the
+    same balance, so one of them is enough. None when the search runs past its budget."""
+    days: list[list[int]] = []
+    for n in candidate:
+        if days and dates[days[-1][0]] == dates[n]:
+            days[-1].append(n)
+        else:
+            days.append([n])
+    steps = 0
+
+    def one_order(left: list[int], last: Decimal) -> Optional[list[int]]:
+        nonlocal steps
+        steps += 1
+        if steps > budget:
+            return None
+        if not left:
+            return []
+        for i, n in enumerate(left):
+            if last + signed[n] == balances[n]:
+                rest = one_order(left[:i] + left[i + 1:], balances[n])
+                if rest is not None:
+                    return [n, *rest]
+        return None
+
+    # The first day: any of its lines may come first, opening at what its amount took to its balance.
+    first = days[0]
+    paths: dict[Decimal, list[int]] = {}
+    for i, n in enumerate(first):
+        rest = one_order(first[:i] + first[i + 1:], balances[n])
+        if rest is not None:
+            paths.setdefault(balances[n] - signed[n], [n, *rest])
+    for day in days[1:]:
+        if not paths:
+            break
+        paths = {opening: [*path, *rest] for opening, path in paths.items()
+                 if (rest := one_order(day, balances[path[-1]])) is not None}
+    return None if steps > budget else list(paths.values())
+
+
+_NO_VAT_WORDS = ("no", "none", "exempt", "zero", "outside", "0")
+_VAT_WORDS = {"vat", "yes", "y", "standard", "s", "20"}
+
+
+def _line_vat(row: list[str], roles: dict[str, list[int]], direction: str, amount: Decimal) -> Optional[Decimal]:
+    """The VAT a working sheet states for a line: its input VAT column for money out, output for money in, or one VAT
+    column (a blank or 0 is none); with only a VAT / No VAT column, 20% of what was paid when it says VAT. None when
+    the file says nothing of VAT, or says there is none."""
+    flag = _key(row[roles["vat_flag"][0]]) if "vat_flag" in roles else ""
+    if flag.startswith(_NO_VAT_WORDS):
+        return None
+    for role in ("vat_out" if direction == "out" else "vat_in", "vat"):
+        if role in roles:
+            figure = parse_amount(row[roles[role][0]])
+            return abs(figure).quantize(PENNY) if figure else None
+    if flag in _VAT_WORDS:
+        return vat_in_gross(amount, VatTreatment.STANDARD)
+    return None
 
 
 def statement(table: Table, account_kind: Optional[str]) -> Optional[Statement]:
@@ -254,6 +332,12 @@ def statement(table: Table, account_kind: Optional[str]) -> Optional[Statement]:
             ok, flipped = _chain(signed, shown_balances), _chain([-a for a in signed], shown_balances)
             if ok or flipped:
                 found.append((candidate, ok, flipped and not ok))
+        if not found and len(keep) > 1 and all(balances[n] is not None for n in keep):
+            # A sheet sorted by date after its balances were worked out has each day's lines out of the bank's order:
+            # the order the balances follow is put back, one day at a time, when only one order (and sign) does.
+            for sign in (1,) if explicit else (1, -1):
+                for put_back in _put_back(orders[0], dates, {n: raw[n] * sign for n in keep}, balances) or []:
+                    found.append((put_back, sign == 1, sign == -1))
         if len(found) > 1:
             return None   # the file could run either way, with different signs: not certain
         if found:
@@ -262,8 +346,9 @@ def statement(table: Table, account_kind: Optional[str]) -> Optional[Statement]:
             return None   # the balances don't follow the amounts either way
         elif account_kind is None:
             return None
-        if against and explicit:
+        if against and explicit and account_kind != "credit_card":
             return None   # the file says the direction: a balance that disagrees is not to be trusted
+        # (on a card it doesn't disagree: its balance is what is owed, which grows with the spending paid out)
 
     card = account_kind == "credit_card" and not explicit
     flip = False
@@ -279,16 +364,21 @@ def statement(table: Table, account_kind: Optional[str]) -> Optional[Statement]:
             positives = sum(raw[n] > 0 for n in keep)
             flip = positives >= len(keep) - positives   # mostly positive: spending written positive, as Amex does
     elif has_balances:
-        flip = against   # the balance falls by a positive amount: it is money out
+        # the balance falls by a positive amount: it is money out. Paid in and paid out columns keep their own say.
+        flip = against and not explicit
     elif account_kind is None and not explicit:
         return None   # one amount column, no balance, and not known whether it is a bank account or a card
 
+    # A sheet whose days were put back gives its lines in the bank's order, so the balance check follows them; any
+    # other file keeps its own order, oldest or newest first.
     lines = []
-    for n in keep:
+    for n in order if order not in (keep, keep[::-1]) else keep:
         amount = -raw[n] if flip else raw[n]
         currency = (cell(rows[n], "currency") or "GBP").upper()
         lines.append(Line(date=dates[n], text=texts[n], amount=abs(amount), direction="in" if amount > 0 else "out",
-                          balance=balances[n], currency=currency, kind=cell(rows[n], "type") or None))
+                          balance=balances[n], currency=currency, kind=cell(rows[n], "type") or None,
+                          note=" · ".join(rows[n][c] for c in roles.get("note", []) if rows[n][c]),
+                          vat=_line_vat(rows[n], roles, "in" if amount > 0 else "out", abs(amount))))
     shown = [n for n in order if balances[n] is not None]
     closing = balances[shown[-1]] if shown else None
     if opening is None and shown:

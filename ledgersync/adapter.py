@@ -10,11 +10,16 @@ from collections import Counter
 from decimal import Decimal
 from typing import Optional
 
-from .accounts import (BY_CODE, CARDS, CLEARING, DEBTORS, LOANS, SUSPENSE, AccountType, owner_code, pays_cards)
-from .payees import card_payment, media_business, on_account, personal, processor
+from .accounts import (BY_CODE, CARDS, CLEARING, DEBTORS, INTERCOMPANY, LOANS, SUSPENSE, AccountType, owner_code,
+                       pays_cards)
+from .payees import card_payment, media_business, on_account, personal, processor, related
 from .checks import OWED_TO, issue, normalise
 from .models import BOUGHT, DOCUMENT_TYPES, BusinessSettings, Direction, Transaction
 from .money import VatTreatment, to_money, vat_in_gross
+
+ACCOUNTANCY, PETTY_CASH = "7601", "1230"
+# What a bank line drawing cash says: a withdrawal at a cash machine or the counter.
+_CASH = re.compile(r"\b(cash|atm|cashpoint|withdrawal|lnk)\b", re.IGNORECASE)
 
 
 def parse_date(text) -> Optional[dt.date]:
@@ -242,13 +247,21 @@ def _recoded(code: str, row: dict, settings: BusinessSettings) -> str:
     Clearing, not to sales: it is sales less the processor's fees and refunds, which its payout report shows. A credit
     on a card statement worded as a payment is the card being paid off: a transfer from the client's bank. Spending
     with a consumer service (a streaming subscription) is the owner's: the Director's Loan Account for a company,
-    Drawings for anyone else (left as read when the kind of business isn't known)."""
+    Drawings for anyone else (left as read when the kind of business isn't known). A bank line to or from one of the
+    client's related companies is an inter-company loan."""
     account = BY_CODE.get(code)
     if account is None:
         return code
-    loose = code == SUSPENSE or account.type in (AccountType.INCOME, AccountType.EXPENSE)
     names = (row.get("counterparty"), row.get("description"))
+    if _document_type(row) == "statement" and related(settings.firm_fees, *names):
+        # The firm's own fees, under the name they show on its clients' bank lines (the firm's setting).
+        return ACCOUNTANCY
+    loose = code == SUSPENSE or account.type in (AccountType.INCOME, AccountType.EXPENSE)
     owners = code == LOANS and _document_type(row) == "statement"   # a mortgage payment, read as a loan repayment
+    if (_document_type(row) == "statement" and (loose or code == LOANS)
+            and related(settings.related_companies, *names)):
+        # Money to or from a company under the same ownership: a loan between the two, never a sale or a cost.
+        return INTERCOMPANY
     if (row.get("direction") == "in" and _document_type(row) == "statement" and loose
             and settings.bank_account in CARDS and card_payment(*names)):
         # Money in on a card statement, worded as a payment: the card paid off from the bank, never a sale.
@@ -310,6 +323,11 @@ def to_transactions(rows: list[dict], source: str, settings: BusinessSettings, o
         if recoded != code:
             issues = [i for i in issues if i.code != "account_unclear"]
             code = recoded
+        if (code == PETTY_CASH and _document_type(row) == "statement"
+                and not _CASH.search(f"{row.get('description') or ''} {row.get('counterparty') or ''}")):
+            # Petty Cash is cash drawn from the bank: a payment to anyone else (DEBITAM, the firm's fee) is not.
+            issues.append(issue("account_unclear", "Account unclear: put in Suspense. Choose one."))
+            code = SUSPENSE
         vat, net = _printed_vat(row, to_money(row.get("vat")), printed), to_money(row.get("document_net"))
         kind = _document_type(row)
         statement = kind == "statement"
@@ -339,6 +357,7 @@ def to_transactions(rows: list[dict], source: str, settings: BusinessSettings, o
                          document_net=abs(net) if net is not None and not statement else None,
                          not_vat_invoice=not statement and bool(row.get("not_vat_invoice")),
                          vat_stated=not statement and vat is None and bool(row.get("vat_stated")),
+                         vat_from_file=statement and vat is not None and bool(row.get("vat_from_file")),
                          total_worked_out=_worked_out(row, printed), cis_deducted=cis,
                          people=row.get("people") if row.get("people") in ("one", "several") else None,
                          bought=row.get("bought") if row.get("bought") in BOUGHT else None,

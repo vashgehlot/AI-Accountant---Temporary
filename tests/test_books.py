@@ -8,7 +8,7 @@ from helpers import (acme_two_years, acme_with_a_non_gbp_row, acme_with_statemen
 
 from ledgersync import books, ledger
 from ledgersync.errors import InvalidInput, InvalidTransactions, NotFound, YearClosed
-from ledgersync.models import BankAccount, ClientPatch, ManualUpload, OpeningBalances, OpeningLine, OpenItem, RowPatch
+from ledgersync.models import (BankAccount, ClientPatch, Issue, ManualUpload, MemoryDraft, OpeningBalances, OpeningLine, OpenItem, RowPatch)
 
 pytestmark = pytest.mark.mongo
 
@@ -102,8 +102,8 @@ def test_a_statement_straddling_the_first_year_start_is_not_counted_twice(store,
     books.set_opening(store, acme, OPENING_BANK)
     statement_across_the_first_year_start(store, acme)
     tb = books.trial_balance(store, acme, YEAR_1)
-    # the £50.00 line has no document, so it sits in Suspense rather than on its cost account
-    assert (net(tb, "1200"), net(tb, "7504"), net(tb, "9998")) == (D("950.00"), D("0.00"), D("50.00"))
+    # the £50.00 line has no document: booked to its cost account with no VAT, and its receipt asked for
+    assert (net(tb, "1200"), net(tb, "7504"), net(tb, "9998")) == (D("950.00"), D("50.00"), D("0.00"))
     march, _ = books.ledger(store, acme, YEAR_1).transactions
     assert [(i.code, i.message) for i in march.issues] == [("before_first_year", (
         "Dated before the first year: already in the opening balances, so not booked. Tick Include to book it."))]
@@ -113,8 +113,8 @@ def test_ticking_include_books_a_row_dated_before_the_first_year(store, acme):
     books.set_opening(store, acme, OPENING_BANK)
     statement_across_the_first_year_start(store, acme, include=True)
     tb = books.trial_balance(store, acme, YEAR_1)
-    # neither line has a document, so both sit in Suspense rather than on their cost account
-    assert (net(tb, "1200"), net(tb, "7504"), net(tb, "9998")) == (D("850.00"), D("0.00"), D("150.00"))
+    # neither line has a document: both are booked to their cost account with no VAT, and their receipts asked for
+    assert (net(tb, "1200"), net(tb, "7504"), net(tb, "9998")) == (D("850.00"), D("150.00"), D("0.00"))
 
 
 def test_a_pre_year_invoice_doesnt_duplicate_its_brought_forward_item(store, acme):
@@ -464,11 +464,11 @@ def test_a_manual_row_for_an_unknown_year_is_not_found(store, acme_two_years):
         ledger.add_manual(store, acme_two_years, ManualUpload(year_start=date(2020, 4, 1), transactions=[row(gross=D("5.00"))]))
 
 
-def test_a_purchase_of_50_or_more_without_its_document_is_held_in_suspense(mongo_store, acme_with_year_one):
+def test_a_purchase_of_50_or_more_without_its_document_is_booked_to_its_account(mongo_store, acme_with_year_one):
     add_rows(mongo_store, acme_with_year_one, row(date=date(2025, 7, 1), gross=D("240.00"), account_code="7400",
              document_type="statement", counterparty="Trainline", description="TRAINLINE"), year_start=date(2025, 4, 1))
     tb = books.trial_balance(mongo_store, acme_with_year_one, date(2025, 4, 1))
-    assert net(tb, "9998") == D("240.00") and net(tb, "7400") == 0
+    assert net(tb, "9998") == 0 and net(tb, "7400") == D("240.00")
 
 
 def test_a_purchase_under_50_without_a_document_is_a_cost_with_no_vat(mongo_store, acme_with_year_one):
@@ -494,7 +494,7 @@ def test_the_rows_trial_balance_equals_the_posted_one(mongo_store, mongo_db, acm
     assert lines(rows) and lines(rows) == lines(posted)
 
 
-def test_a_held_purchase_says_what_it_needs(mongo_store, acme_with_year_one):
+def test_a_purchase_booked_without_its_document_says_what_it_wants(mongo_store, acme_with_year_one):
     # The firm's materiality, so the fixture's £60 stationery receipt is too small to ask about as equipment.
     ledger.change_client(mongo_store, acme_with_year_one, ClientPatch(materiality=D("1500")))
     add_rows(mongo_store, acme_with_year_one,
@@ -507,14 +507,28 @@ def test_a_held_purchase_says_what_it_needs(mongo_store, acme_with_year_one):
              row(date=date(2025, 7, 3), gross=D("38.50"), vat=D("6.42"), account_code="7300",
                  document_type="statement", description="SHELL"), year_start=date(2025, 4, 1))
     rows = books.ledger(mongo_store, acme_with_year_one, date(2025, 4, 1)).transactions
-    said = {r.gross: [i.message for i in r.issues if i.code == "needs_document"] for r in rows}
-    assert said[D("240.00")] == ["Held in Suspense: needs its receipt or invoice."]
-    assert said[D("300.00")] == ["Held in Suspense: needs a full VAT invoice."]
+    said = {r.gross: [i.message for i in r.issues if i.code == "document_wanted"] for r in rows}
+    assert said[D("240.00")] == ["Booked with no VAT reclaimed: upload its receipt or invoice."]
+    assert said[D("300.00")] == ["Booked with no VAT reclaimed: upload its full VAT invoice to reclaim the VAT."]
     # a fare is zero-rated, so over £250 it still only needs its receipt: no VAT invoice exists to wait for
-    assert said[D("310.00")] == ["Held in Suspense: needs its receipt or invoice."]
+    assert said[D("310.00")] == ["Booked with no VAT reclaimed: upload its receipt or invoice."]
     assert said[D("38.50")] == []
-    assert all(i.severity == "warning" for r in rows for i in r.issues if i.code == "needs_document")
+    assert all(i.severity == "warning" for r in rows for i in r.issues if i.code == "document_wanted")
+    assert not [i for r in rows for i in r.issues if i.code == "needs_document"]   # nothing is held
     assert books.summary(mongo_store, acme_with_year_one, date(2025, 4, 1)).to_review == 3
+    tb = books.trial_balance(mongo_store, acme_with_year_one, date(2025, 4, 1))
+    # (7504 holds the fixture's own £60 stationery receipt too)
+    assert (net(tb, "7400"), net(tb, "7504"), net(tb, "9998")) == (D("550.00"), D("360.00"), D("0.00"))
+
+
+def test_a_client_that_is_not_vat_registered_is_asked_for_a_receipt_not_a_vat_invoice(mongo_store, acme_with_year_one):
+    ledger.change_client(mongo_store, acme_with_year_one, ClientPatch(materiality=D("1500"), vat_registered=False))
+    add_rows(mongo_store, acme_with_year_one,
+             row(date=date(2025, 7, 2), gross=D("300.00"), account_code="7504", document_type="statement",
+                 counterparty="Currys", description="CURRYS"), year_start=date(2025, 4, 1))
+    rows = books.ledger(mongo_store, acme_with_year_one, date(2025, 4, 1)).transactions
+    assert [i.message for r in rows for i in r.issues if i.code == "document_wanted"] == [
+        "Booked from the bank line: upload its receipt or invoice for the records."]
 
 
 # ─── Closed is closed: a year closed before the document rules stays as it closed ──────────────────────────────
@@ -556,9 +570,9 @@ def test_reopening_a_year_closed_before_the_rules_applies_them(mongo_store, acme
     books.reopen(mongo_store, client_id, YEAR_1)
 
     tb = books.trial_balance(mongo_store, client_id, YEAR_1)
-    assert (net(tb, "7400"), net(tb, "9998")) == (D("0.00"), D("240.00"))
+    assert (net(tb, "7400"), net(tb, "9998")) == (D("240.00"), D("0.00"))
     built = books.ledger(mongo_store, client_id, YEAR_1)
-    assert [i for r in built.transactions for i in r.issues if i.code == "needs_document"]
+    assert [i for r in built.transactions for i in r.issues if i.code == "document_wanted"]
 
 
 def test_a_year_closed_now_is_stamped_with_the_rules(mongo_store, acme_with_year_one):
@@ -830,8 +844,8 @@ def test_a_closed_years_row_is_history_but_never_flagged(store, acme):
 
 @pytest.mark.mongo
 def test_vat_the_rules_do_not_reclaim_is_said_on_the_row_and_the_books_hold_none(store, acme):
-    # A £547.84 receipt for phones with £91.31 VAT on it: over £250 with no full VAT invoice, so it is held whole in
-    # Suspense. A £9.72 receipt with the supplier's VAT number reclaims its £1.62, and says nothing. (A hotel stay in
+    # A £547.84 receipt for phones with £91.31 VAT on it: over £250 with no full VAT invoice, so it is booked whole to
+    # its account and the VAT invoice asked for. A £9.72 receipt with the supplier's VAT number reclaims its £1.62, and says nothing. (A hotel stay in
     # the UK is booked with its VAT at once: the test after next.)
     add_rows(store, acme,
              row(date=date(2025, 6, 1), gross=D("547.84"), vat=D("91.31"), account_code="7502", description="Phones"),
@@ -841,11 +855,11 @@ def test_vat_the_rules_do_not_reclaim_is_said_on_the_row_and_the_books_hold_none
     assert (phones.vat_posted, phones.vat_not_reclaimed) == (D("91.31"), D("91.31")) and "VAT invoice" in phones.vat_not_reclaimed_why
     assert (bap.vat_posted, bap.vat_not_reclaimed, bap.vat_not_reclaimed_why) == (D("1.62"), None, None)
     tb = books.trial_balance(store, acme, YEAR_1)
-    assert (net(tb, "9998"), net(tb, "7502"), net(tb, "2201")) == (D("547.84"), D("0"), D("1.62"))
+    assert (net(tb, "9998"), net(tb, "7502"), net(tb, "2201")) == (D("0"), D("547.84"), D("1.62"))
 
 
 @pytest.mark.mongo
-def test_vat_a_person_enters_on_a_held_row_books_it_and_reclaims_the_vat_until_they_take_it_back(store, acme):
+def test_vat_a_person_enters_on_a_row_wanting_its_invoice_is_reclaimed_until_they_take_it_back(store, acme):
     add_rows(store, acme, row(date=date(2025, 6, 1), gross=D("547.84"), account_code="7502", description="Phones",
                               not_vat_invoice=True))
     rid = first_row_id(store, acme)
@@ -865,7 +879,7 @@ def test_vat_a_person_enters_on_a_held_row_books_it_and_reclaims_the_vat_until_t
     assert [i.code for i in phones.issues if i.severity != "info"] == [] and "vat_confirmed" in [i.code for i in phones.issues]
     ledger.change_row(store, acme, rid, RowPatch(vat_confirmed=False))           # Don't reclaim it
     phones, figures = books_now()
-    assert figures == (D("547.84"), D("0"), D("0")) and phones.vat_not_reclaimed == D("91.31")
+    assert figures == (D("0"), D("547.84"), D("0")) and phones.vat_not_reclaimed == D("91.31")   # whole, no VAT
     ledger.change_row(store, acme, rid, RowPatch(vat_confirmed=True))            # Reclaim it
     assert books_now()[1] == (D("0"), D("456.53"), D("91.31"))
     ledger.change_row(store, acme, rid, RowPatch(revert=True))                   # as read: nobody vouches for VAT
@@ -958,3 +972,169 @@ def test_the_vat_before_the_books_start_comes_from_the_opening_vat_balances(stor
     v = books.vat_figures(store, acme, date(2025, 4, 1), date(2025, 3, 1), date(2025, 5, 31))
     assert (v.box1, v.box4, v.box5) == (D("1200.00"), D("300.00"), D("900.00"))
     assert any("opening balances" in note and "boxes 6 and 7" in note for note in v.notes)
+
+
+def test_a_payment_to_hmrc_shipley_pays_the_corporation_tax_the_year_opened_owing(store, acme):
+    # 3AM-AN: £21,560.69 to HMRC Shipley, read as VAT, paid the £21,600.75 of corporation tax brought forward.
+    books.set_opening(store, acme, OpeningBalances(lines=[
+        OpeningLine(code="1200", debit=D("30000.00")), OpeningLine(code="2320", credit=D("21600.75")),
+        OpeningLine(code="2202", credit=D("3871.81")), OpeningLine(code="3200", credit=D("4527.44"))]))
+    add_rows(store, acme, row(date=date(2025, 12, 2), gross=D("21560.69"), account_code="2202",
+                              document_type="statement", counterparty="HMRC", description="Sent money to HMRC Shipley"),
+             year_start=YEAR_1)
+    [paid] = [r for r in books.ledger(store, acme, YEAR_1).transactions if r.gross == D("21560.69")]
+    assert paid.account_code == "2320"
+    tb = books.trial_balance(store, acme, YEAR_1)
+    assert (net(tb, "2320"), net(tb, "2202")) == (D("-40.06"), D("-3871.81"))
+
+
+# ─── The client's coding memories in the books ─────────────────────────────────
+
+def troolis(*dates: date, account_code="7501", **overrides):
+    """A £35.00 TROOLI statement line out of the bank on each date, read as account_code."""
+    return [row(date=d, gross=D("35.00"), account_code=account_code, document_type="statement", counterparty="TROOLI LTD",
+                description="TROOLI LTD / ref: TROOLI-9000528", document_ref=f"t{k}", **overrides)
+            for k, d in enumerate(dates)]
+
+
+def troolis_memory(store, client_id):
+    return store.add_memory(client_id, MemoryDraft(payee="TROOLI LTD", account_code="7502", made_by="a@firm.test",
+                                                   how="chat"))
+
+
+def test_a_memory_recodes_the_years_lines_and_forgetting_it_puts_them_back(store, acme):
+    add_rows(store, acme, *troolis(date(2025, 6, 1), date(2025, 7, 1), date(2025, 8, 1)), bank_account="1200")
+    tb = books.trial_balance(store, acme, YEAR_1)
+    assert (net(tb, "7501"), net(tb, "7502")) == (D("105.00"), 0)
+    memory = troolis_memory(store, acme)
+    tb = books.trial_balance(store, acme, YEAR_1)
+    assert (net(tb, "7501"), net(tb, "7502")) == (0, D("105.00"))
+    store.forget_memory(acme, memory.id)
+    tb = books.trial_balance(store, acme, YEAR_1)
+    assert (net(tb, "7501"), net(tb, "7502")) == (D("105.00"), 0)
+
+
+def test_a_closed_year_keeps_its_figures_when_a_memory_is_made(store, acme):
+    add_rows(store, acme, *troolis(date(2025, 6, 1)), *troolis(date(2026, 5, 1)), bank_account="1200")
+    books.close(store, acme, YEAR_1)
+    before_tb = books.trial_balance(store, acme, YEAR_1)
+    before_rows = [(r.id, r.account_code) for r in books.ledger(store, acme, YEAR_1).transactions]
+    troolis_memory(store, acme)
+    after = books.ledger(store, acme, YEAR_1)
+    assert books.trial_balance(store, acme, YEAR_1) == before_tb
+    assert [(r.id, r.account_code) for r in after.transactions] == before_rows
+    assert (net(before_tb, "7501"), net(before_tb, "7502")) == (D("35.00"), 0)
+    assert not after.year.changed_since_closed
+    assert all(r.remembered_by is None for r in after.transactions)
+    open_year = books.trial_balance(store, acme, YEAR_2)
+    assert (net(open_year, "7501"), net(open_year, "7502")) == (0, D("35.00"))
+    books.reopen(store, acme, YEAR_1)
+    reopened = books.trial_balance(store, acme, YEAR_1)
+    assert (net(reopened, "7501"), net(reopened, "7502")) == (0, D("35.00"))
+
+
+def coded(store, client_id, start):
+    """The year's lines as (account, the memory that coded it), and whether it has changed since it closed."""
+    built = books.ledger(store, client_id, start)
+    return [(r.account_code, r.remembered_by) for r in built.transactions], built.year.changed_since_closed
+
+
+def test_a_year_closed_with_a_memory_in_use_keeps_the_memorys_coding(store, acme):
+    # Final review C1: once a year closed, its lines were left to the model's coding, so a year closed with a memory
+    # in use showed other figures than it closed with, said it had changed since, and the next year opened from
+    # balances its own trial balance no longer gave.
+    from ledgersync import remembering
+    add_rows(store, acme, *troolis(date(2025, 6, 1)), *troolis(date(2026, 5, 1)), bank_account="1200")
+    memory = troolis_memory(store, acme)
+    assert coded(store, acme, YEAR_1) == ([("7502", memory.id)], False)
+    books.close(store, acme, YEAR_1)
+    assert coded(store, acme, YEAR_1) == ([("7502", memory.id)], False)
+    tb = books.trial_balance(store, acme, YEAR_1)
+    assert (net(tb, "7501"), net(tb, "7502")) == (0, D("35.00"))
+    [listed] = remembering.views(store, acme, YEAR_1)   # the closed year's list counts the line it codes
+    assert (listed.id, listed.lines) == (memory.id, 1)
+    # An offer counts the open years' lines only: the closed year's line stays as it closed.
+    [next_year] = books.ledger(store, acme, YEAR_2).transactions
+    found = remembering.offer(store, acme, next_year.id, "7504")
+    assert (found.lines, found.current.id) == (0, memory.id)
+    # Forgotten, it no longer codes the open year; the closed year keeps what it closed with.
+    store.forget_memory(acme, memory.id)
+    assert coded(store, acme, YEAR_1) == ([("7502", memory.id)], False)
+    assert coded(store, acme, YEAR_2)[0] == [("7501", None)]
+    # Reopened, the year is coded by the memories as they are now: none.
+    books.reopen(store, acme, YEAR_1)
+    assert coded(store, acme, YEAR_1)[0] == [("7501", None)]
+
+
+def test_a_memory_made_after_a_year_closed_codes_it_once_reopened(store, acme):
+    add_rows(store, acme, *troolis(date(2025, 6, 1)), bank_account="1200")
+    books.close(store, acme, YEAR_1)
+    memory = troolis_memory(store, acme)   # made straight after closing, in the same second
+    assert coded(store, acme, YEAR_1) == ([("7501", None)], False)
+    books.reopen(store, acme, YEAR_1)
+    assert coded(store, acme, YEAR_1) == ([("7502", memory.id)], False)
+
+
+def test_a_person_coding_a_remembered_line_back_to_the_account_read_keeps_it_there(store, acme):
+    # Final review C2: a person's account was only known by its differing from what was read, so a line a memory codes
+    # (7502) that the person set back to the account the model read (7501) was taken by the memory again: "Just this
+    # line" closed with the line still on 7502.
+    from ledgersync import remembering
+    add_rows(store, acme, *troolis(date(2025, 6, 1)), bank_account="1200")
+    memory = troolis_memory(store, acme)
+    assert coded(store, acme, YEAR_1)[0] == [("7502", memory.id)]
+    [line] = ledger.change_row(store, acme, first_row_id(store, acme), RowPatch(account_code="7501")).transactions
+    assert (line.account_code, line.remembered_by, line.account_chosen) == ("7501", None, True)
+    assert "remembered" not in [i.code for i in line.issues]
+    # The page asks "Update the memory, or just this line?"
+    assert remembering.offer(store, acme, line.id, "7501").current.id == memory.id
+    # Revert gives it back to the memory.
+    [line] = ledger.change_row(store, acme, line.id, RowPatch(revert=True)).transactions
+    assert (line.account_code, line.remembered_by) == ("7502", memory.id)
+
+
+def test_a_line_set_back_to_the_account_read_is_shown_edited_so_the_page_offers_revert(store, acme):
+    # The re-review of C2: nothing on the line differs from what was read, so no original is kept, and the page (which
+    # offers Revert and the Edited badge on an edited row) gave no way back to the memory but a detour.
+    add_rows(store, acme, *troolis(date(2025, 6, 1)), bank_account="1200")
+    troolis_memory(store, acme)
+    [line] = ledger.change_row(store, acme, first_row_id(store, acme), RowPatch(account_code="7501")).transactions
+    assert (line.account_code, line.original, line.edited) == ("7501", None, True)
+    [line] = ledger.change_row(store, acme, line.id, RowPatch(revert=True)).transactions
+    assert line.edited is False
+
+
+def test_forgetting_a_memory_asks_again_what_the_line_asks(store, acme):
+    unclear = troolis(date(2025, 6, 1), account_code="9998")
+    unclear[0] = unclear[0].model_copy(update={"issues": [Issue(code="account_unclear", severity="warning",
+                                                                message="Account unclear: put in Suspense. Choose one.")]})
+    add_rows(store, acme, *unclear, bank_account="1200")
+
+    def asks():
+        [line] = books.ledger(store, acme, YEAR_1).transactions
+        return line.account_code, "account_unclear" in [i.code for i in line.issues]
+    assert asks() == ("9998", True)
+    memory = store.add_memory(acme, MemoryDraft(payee="TROOLI LTD", account_code="7504", made_by="a@firm.test",
+                                                how="chat"))
+    assert asks() == ("7504", False)
+    store.forget_memory(acme, memory.id)
+    assert asks() == ("9998", True)
+
+
+def test_the_offer_counts_how_often_people_coded_its_memorys_lines_otherwise_in_the_open_years(store, acme):
+    # In-app test G5: 62 conflicts in three months at Green Courier came from one memory, each asked afresh. The prompt
+    # now says how often people have coded the memory's lines otherwise, over the open years (a closed year's lines
+    # are coded as it closed, and can't be changed now).
+    from ledgersync import remembering
+    add_rows(store, acme, *troolis(date(2025, 6, 1), date(2026, 5, 1), date(2026, 6, 1), date(2026, 7, 1)),
+             bank_account="1200")
+    closed, first, second, third = (r.id for r in store.rows(acme))
+    memory = troolis_memory(store, acme)
+    ledger.change_row(store, acme, closed, RowPatch(account_code="7504"))   # coded otherwise in a year now closed
+    books.close(store, acme, YEAR_1)
+    ledger.change_row(store, acme, first, RowPatch(account_code="7504"))
+    found = remembering.offer(store, acme, first, "7504")
+    assert (found.current.id, found.current.overridden, found.current.lines) == (memory.id, 1, 2)
+    ledger.change_row(store, acme, second, RowPatch(account_code="7504"))
+    found = remembering.offer(store, acme, second, "7504")
+    assert (found.current.overridden, found.current.lines) == (2, 1)   # this line and the other; not the closed year's

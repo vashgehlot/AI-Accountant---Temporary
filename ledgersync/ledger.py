@@ -11,12 +11,13 @@ from typing import Iterable, Optional
 from weakref import WeakKeyDictionary
 
 from .accounts import (BANK_SLOTS, BY_CODE, CARDS, MAX_OWNERS, OWNER_WORDS, STAFF_EXPENSES, SUSPENSE, AccountType,
-                       Owners, choosable, owner_codes, owner_slots, pays_cards)
+                       Owners, owner_codes, owner_slots, pays_cards)
+from . import memory
 from .checks import ACCEPTABLE, long_date
 from .payees import card_payment
 from .errors import ClientArchived, InvalidInput, NotFound, YearClosed
-from .models import (BankAccount, BusinessSettings, Client, ClientFields, ClientPatch, ClientSummary, Ledger, Owner,
-                     ManualUpload, RowPatch, Transaction)
+from .models import (BankAccount, BusinessSettings, Client, ClientFields, ClientPatch, ClientSummary, ClosedPeriod,
+                     Ledger, Owner, ManualUpload, RowPatch, Transaction)
 from .rows import WHOLE_DOCUMENT, StoredRow
 from .store_mongo import MongoStore
 from .years import year_bounds, year_index
@@ -28,17 +29,27 @@ def bank_codes(client: Client) -> tuple[str, ...]:
 
 
 def settings_for(client: Client) -> BusinessSettings:
-    """How a client's rows are booked: its name (whose books), its VAT registration and kind of business, and its
-    bank accounts and cards. Its first current account is the default bank (its first account if it has none)."""
+    """How a client's rows are booked: its name (whose books), its VAT registration and kind of business, its bank
+    accounts and cards, their names and the account numbers those hold, its first year, its memories (forgotten ones
+    too: a closed year's lines are coded by those in force when it closed) and its closed years' days and closing
+    times. Its first current account is the default bank (its first account if it has none)."""
     codes = bank_codes(client)
+    first_year = year_bounds(client.first_year_end, 0)
     default = next((a.code for a in client.bank_accounts if a.kind == "current"), codes[0])
+    # An account number is a run of exactly 8 digits (UK account numbers are): not the sort code too.
+    numbers = {a.code: tuple(re.findall(r"(?<!\d)\d{8}(?!\d)", a.name)) for a in client.bank_accounts}
     return BusinessSettings(business_name=client.name, vat_registered=client.vat_registered,
                             vat_from=client.vat_from if client.vat_registered else None,
                             business_type=client.business_type, bank_accounts=codes, bank_account=default,
+                            bank_numbers={code: held for code, held in numbers.items() if held},
+                            bank_names={a.code: a.name for a in client.bank_accounts},
                             owners=owner_slots_of(client), owner_names=tuple(name for _, name in owners_of(client)),
-                            books_start=year_bounds(client.first_year_end, 0)[0],
+                            books_start=first_year[0], first_year_end=first_year[1],
                             capitalise_from=client.capitalise_from, nature_of_business=client.nature_of_business,
-                            sic_code=client.sic_code)
+                            sic_code=client.sic_code, related_companies=tuple(client.related_companies),
+                            memories=tuple(client.memories),
+                            closed_years=tuple(ClosedPeriod(start=c.start, end=c.end, closed_at=c.closed_at)
+                                               for c in client.closed_years))
 
 
 def bank_choices(client: Client, upload_bank: Optional[str] = None) -> tuple[str, ...]:
@@ -61,8 +72,9 @@ def owner_slots_of(client: Client) -> tuple[int, ...]:
 
 
 def _choosable_codes(client: Client) -> set[str]:
-    """The accounts a row of this client can be coded to."""
-    return {a.code for a in choosable(client.business_type, bank_choices(client), owners_of(client))}
+    """The accounts a row of this client can be coded to: memory.choosable_codes from its settings, the one place
+    that says it, so a memory refuses what the row's Edit refuses."""
+    return set(memory.choosable_codes(settings_for(client)))
 
 
 def check_bank_account(client: Client, code: str) -> None:
@@ -328,8 +340,8 @@ def needs_review(row: Transaction) -> bool:
     return any(found.severity in ("error", "warning") for found in row.issues)
 
 
-# Each store's clients: (revision, rows, rows to review), as the clients page last worked them out.
-_counted: WeakKeyDictionary[MongoStore, dict[int, tuple[int, int, int]]] = WeakKeyDictionary()
+# Each store's clients: (revision, rows, rows to review, the rows' ids), as the clients page last worked them out.
+_counted: WeakKeyDictionary[MongoStore, dict[int, tuple[int, int, int, frozenset[int]]]] = WeakKeyDictionary()
 
 
 def _books():
@@ -364,8 +376,10 @@ def summaries(store: MongoStore, archived: bool = False, records=None) -> list[C
         known = counted.get(client.id)
         if known is None or known[0] != revision:
             rows = _books().all_rows(store, client.id)
-            known = counted[client.id] = (revision, len(rows), sum(needs_review(r) for r in rows))
-        unseen = records.unseen_background_changes(client.id) if records is not None else 0
+            known = counted[client.id] = (revision, len(rows), sum(needs_review(r) for r in rows),
+                                          frozenset(r.id for r in rows))
+        # a change to rows deleted with their document isn't counted: the AI review page doesn't list it
+        unseen = records.unseen_background_changes(client.id, known[3]) if records is not None else 0
         found.append(ClientSummary(**client.model_dump(), rows=known[1], to_review=known[2], ai_unseen=unseen))
     return found
 
@@ -461,6 +475,9 @@ def change_row(store: MongoStore, client_id: int, row_id: int, patch: RowPatch) 
             values["vat_confirmed"] = patch.vat is not None and patch.vat > 0
         if "removed" in sent:
             values["excluded"] = False   # Put back: the row a person removed is in the books again
+        if "account_code" in sent:
+            # The person's account, even when it is the one read: a memory or a rule leaves it to them.
+            values["account_set"] = True
         store.patch_row(client_id, row_id, values)
     return _books().ledger_of(store, client_id, _year_of(store, client, row))
 

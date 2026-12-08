@@ -22,9 +22,11 @@ from typing import Iterator, Optional
 import pymongo
 from pymongo import MongoClient, ReturnDocument
 
+from . import memory as memory_rules
 from .errors import ChangedMeanwhile, ClientArchived, NotFound
-from .models import BankAccount, Client, ClientFields, ClosedYear, OpeningBalances, Owner, Transaction
-from .rows import EDITABLE, OLD_TOTAL, WHOLE_DOCUMENT, StoredRow, now_iso, saved_form
+from .models import (BankAccount, Client, ClientFields, ClosedYear, Memory, MemoryDraft, OpeningBalances, Owner,
+                     Transaction)
+from .rows import EDITABLE, OLD_TOTAL, WHOLE_DOCUMENT, StoredRow, now_exact, now_iso, saved_form
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +41,8 @@ FRESH_FOR = 5.0
 _CLIENT_FIELDS = ("name", "business_type", "contact_name", "contact_email", "contact_phone", "vat_registered",
                   "vat_from",
                   "bank_accounts", "owners", "first_year_end", "ai_review", "company_number", "utr", "vat_number",
-                  "paye_reference", "materiality", "capitalise_from", "nature_of_business", "sic_code")
+                  "paye_reference", "materiality", "capitalise_from", "nature_of_business", "sic_code",
+                  "related_companies")
 _REFERENCES = ("company_number", "utr", "vat_number", "paye_reference", "nature_of_business", "sic_code")
 _CLIENT_PROJECTION = {
     "id": 1,
@@ -62,7 +65,9 @@ _CLIENT_PROJECTION = {
     "paye_reference": 1,
     "nature_of_business": 1,
     "sic_code": 1,
+    "related_companies": 1,
     "closed_years": 1,
+    "memories": 1,
     "archived_at": 1,
     "created_at": 1,
     "updated_at": 1,
@@ -98,7 +103,9 @@ def _client(doc: dict, earliest: Optional[dt.date] = None) -> Client:
         **{field: doc.get(field, "") for field in _REFERENCES},
         **({"bank_accounts": doc["bank_accounts"]} if doc.get("bank_accounts") else {}),
         owners=doc.get("owners") or [],
+        related_companies=doc.get("related_companies") or [],
         closed_years=[ClosedYear.model_validate(y) for y in doc.get("closed_years") or []],
+        memories=[Memory.model_validate(m) for m in doc.get("memories") or []],
         archived=doc.get("archived_at") is not None,
         archived_at=doc.get("archived_at"),
         created_at=doc["created_at"],
@@ -123,7 +130,10 @@ def _stored(rows: list[dict]) -> list[StoredRow]:
             old = [OLD_TOTAL.search(i.get("message", "")) for i in data.get("issues", []) if i.get("code") == "total_mismatch"]
             if old and old[0]:
                 data["document_total"] = old[0].group(1).replace(",", "")
-        chosen = bool(original) and "account_code" in original and original["account_code"] != data.get("account_code")
+        # A person's account: changed from what was read, or set by them even to what was read (a line a memory
+        # codes shows the memory's account, so the one read is a choice too).
+        chosen = bool(data.get("account_set")) or (bool(original) and "account_code" in original
+                                                   and original["account_code"] != data.get("account_code"))
         stored_rows.append(StoredRow(r["id"], r["upload_id"], Transaction.model_validate({**data, "account_chosen": chosen}),
                                      original))
     return stored_rows
@@ -291,6 +301,7 @@ class MongoStore:
             "vat_from": fields.vat_from.isoformat() if fields.vat_from else None,
             "bank_accounts": _stored_accounts(fields.bank_accounts),
             "owners": [o.model_dump(mode="json") for o in fields.owners],
+            "related_companies": list(fields.related_companies),
             "first_year_end": fields.first_year_end.isoformat() if fields.first_year_end else None,
             "ai_review": fields.ai_review,
             "materiality": str(fields.materiality) if fields.materiality is not None else None,
@@ -406,6 +417,39 @@ class MongoStore:
         if not updated:
             raise NotFound("This client was not found.")
         return self._as_client(updated)
+
+    def add_memory(self, client_id: int, draft: MemoryDraft) -> Memory:
+        """Keeps what a person asked the client to remember: its payee normalised and its words lowercased, with the
+        next memory number and the time, to the microsecond (rows.now_exact). When it replaces another memory, that
+        one is forgotten in the same write, at the same time. NotFound for an unknown client."""
+        made_at = now_exact()
+        kept = Memory(**{**draft.model_dump(), "payee": memory_rules.payee_key(draft.payee),
+                         "words": tuple(w.strip().lower() for w in draft.words),
+                         "id": self._next_id("memory"), "made_at": made_at})
+        new = kept.model_dump(mode="json")
+        old = {"$cond": [{"$and": [{"$eq": ["$$m.id", kept.replaces]}, {"$eq": ["$$m.forgotten_at", None]}]},
+                         {"$mergeObjects": ["$$m", {"forgotten_at": made_at}]}, "$$m"]}
+        # A pipeline update, so that pushing the new memory and forgetting the one it replaces are one write.
+        res = self.db.clients.update_one({"id": client_id}, [{"$set": {
+            "memories": {"$concatArrays": [{"$map": {"input": {"$ifNull": ["$memories", []]}, "as": "m", "in": old}},
+                                           [new]]},
+            "updated_at": now_iso(), "revision": {"$add": [{"$ifNull": ["$revision", 0]}, 1]}}}])
+        self._wrote(client_id)
+        if res.matched_count == 0:
+            raise NotFound("This client was not found.")
+        return kept
+
+    def forget_memory(self, client_id: int, memory_id: int) -> Memory:
+        """Forgets a memory: it stays on the client, but is no longer applied. NotFound for an unknown memory or one
+        forgotten already."""
+        updated = self.db.clients.find_one_and_update(
+            {"id": client_id, "memories": {"$elemMatch": {"id": memory_id, "forgotten_at": None}}},
+            {"$set": {"memories.$.forgotten_at": now_exact(), "updated_at": now_iso()}, "$inc": {"revision": 1}},
+            projection=_CLIENT_PROJECTION, return_document=ReturnDocument.AFTER)
+        self._wrote(client_id)
+        if not updated:
+            raise NotFound("This memory was not found, or it is forgotten already.")
+        return next(m for m in self._as_client(updated).memories if m.id == memory_id)
 
     # ─── Uploads and rows ──────────────────────────────────────────────────────
 
@@ -728,6 +772,8 @@ class MongoStore:
             if revert:
                 if "original_printed" in r_data:
                     r_data.update(r_data.pop("original_printed"))
+                    modified = True
+                if r_data.pop("account_set", None) is not None:   # the account is as read again, no one's choice
                     modified = True
                 if "original" not in r_data:
                     continue

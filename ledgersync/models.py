@@ -89,6 +89,85 @@ class Issue(BaseModel):
     difference: Optional[Decimal] = None
 
 
+class MemoryDraft(BaseModel):
+    """What a person asks the client to remember: lines from this payee (as written; memory.payee_key normalises it)
+    and/or with these words in their description, on this bank or card or any, are coded to this account from now
+    on."""
+    payee: str = ""                                # "" for a keyword rule
+    words: tuple[str, ...] = ()                    # lowercase; each the start of a word in the line's description
+    direction: Optional[Direction] = None          # None: a line either way
+    bank_account: Optional[str] = None             # the bank or card whose lines it codes; None: every one's (a
+                                                   # rule on words alone made from a line keeps the line's)
+    account_code: str
+    made_by: str = "user"                          # who made it, as the change log names its actor
+    how: Literal["correction", "question", "chat", "by_hand", "imported"]
+    from_row: Optional[int] = None                 # the row whose correction it came from
+    replaces: Optional[int] = None                 # the memory this one takes the place of
+
+
+class Memory(MemoryDraft):
+    """A coding rule a client keeps: the draft, with its number and when it was made. payee is normalised."""
+    id: int
+    made_at: str                                   # ISO
+    forgotten_at: Optional[str] = None             # set when a person forgets it: kept, but no longer applied
+
+
+class MemoryView(Memory):
+    """A memory as the client's memory list shows it, for a year: what it matches and the account's name, how many of
+    the year's lines it codes, the other memories that match a line it codes (the most specific wins: memory.pick),
+    and how many of the year's lines it matches a person coded to another account (from 2, "often overridden")."""
+    description: str                               # what it matches: memory.describe ("TROOLI", "lines mentioning x")
+    account_name: str
+    lines: int = 0                                 # the year's rows it codes (remembered_by is its id)
+    overlaps: list[int] = Field(default_factory=list)
+    overridden: int = 0
+
+
+class MemoryPreview(BaseModel):
+    """What a memory made by hand would do, said before it is kept: what it matches and the account's name, how many
+    of the client's open-year lines it would recode, and the memories in use whose lines those are now."""
+    description: str                               # memory.describe: "TROOLI", "lines mentioning longcroft"
+    account_name: str
+    lines: int = 0
+    overlaps: list[MemoryView] = Field(default_factory=list)
+
+
+class AccountLines(BaseModel):
+    """An account and how many lines are on it: of the lines an offer would recode, those on it now."""
+    code: str
+    name: str
+    lines: int
+
+
+class RememberOffer(BaseModel):
+    """What the pages offer after a person codes a bank or card line: "Always code TROOLI LTD lines to Telephone and
+    Internet?", with how many of the client's other open-year lines it would recode and the accounts those are on now,
+    the words that tell the payee's lines apart (a narrower rule), the memories whose lines it would recode, why a
+    payee rule can't be made (then only words can), and the memory that codes the row now ("Update the memory / Just
+    this line")."""
+    payee: str                                     # as written on the row; "" when it names none
+    account_code: str
+    account_name: str
+    direction: Optional[Direction] = None          # the row's: the memory made from it takes it (a payee that both
+                                                   # pays and charges the client has each way coded apart)
+    words_choices: list[list[str]] = Field(default_factory=list)   # [["roof"]]: empty when its lines read alike
+    lines: int = 0                                 # the client's other open-year lines the memory would recode
+    from_accounts: list[AccountLines] = Field(default_factory=list)   # the accounts those are on now, most first
+    overlaps: list[MemoryView] = Field(default_factory=list)
+    refused: Optional[str] = None                  # why no payee rule can be made: no payee, or a shop that sells all
+    current: Optional[MemoryView] = None           # the memory that codes the row now, or would but for a person
+    bank_account: Optional[str] = None             # the row's bank or card: a rule on words alone made from it is
+    bank_name: Optional[str] = None                # kept for that one's lines only
+
+
+class ClosedPeriod(BaseModel):
+    """A closed year as matching needs it: its days, and when it was closed, which says which of the client's
+    memories code its lines (those in force then: memory.in_force)."""
+    start: dt.date
+    end: dt.date
+    closed_at: str                                 # ISO
+
+
 class BusinessSettings(BaseModel):
     business_name: str = ""
     # The client's capitalisation threshold: equipment that costs less, net of the VAT reclaimed, is a cost, not an
@@ -102,13 +181,32 @@ class BusinessSettings(BaseModel):
     period_end: Optional[dt.date] = None
     books_start: Optional[dt.date] = None      # the first day of the client's first year: a row dated before it is
                                                # already in the opening balances
+    first_year_end: Optional[dt.date] = None   # the last day of the client's first year: what was owed when it began
+                                               # is paid in it
     bank_account: str = BANK                   # the default bank: a receipt's, and a bank line's without its own
     bank_accounts: tuple[str, ...] = (BANK,)   # the client's bank accounts and cards, by code
+    # For each of them, by code, the account numbers its name holds: the runs of exactly 8 digits ("NatWest 504110
+    # 40332209" holds 40332209, not the sort code). A name with none has no entry. A bank line naming one is money
+    # moving to that account.
+    bank_numbers: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    # And their names, as the client calls them, by code: a payment to a card whose statement shows no repayment is a
+    # transfer only when it names the card.
+    bank_names: dict[str, str] = Field(default_factory=dict)
     owners: tuple[int, ...] = ()               # the slots of its directors, partners or members, in order; () when
                                                # none are listed: the first owner's accounts (slot 0) are used
     owner_names: tuple[str, ...] = ()          # their names, as the client lists them
     nature_of_business: str = ""               # what the business does, as the firm describes it
     sic_code: str = ""                         # its SIC code, if the firm gave one
+    related_companies: tuple[str, ...] = ()    # companies under the same ownership, as the client lists them
+    firm_fees: tuple[str, ...] = ()            # the names the firm's own fees show under on bank lines (the firm's
+                                               # setting, LEDGERSYNC_FIRM_FEE_NAMES): always Accountancy Fees
+    # The corporation tax, PAYE and VAT owed when the client's first year began, by account (its opening balances):
+    # an HMRC payment of about that much pays it.
+    taxes_owed_at_start: dict[str, Decimal] = Field(default_factory=dict)
+    # The client's coding memories, forgotten ones too: a closed year's lines are coded by those in force when it
+    # closed, an open year's by those not forgotten (memory.Memories).
+    memories: tuple[Memory, ...] = ()
+    closed_years: tuple[ClosedPeriod, ...] = ()    # the client's closed years, the first first
 
 
 class Settlement(BaseModel):
@@ -167,6 +265,7 @@ class Transaction(BaseModel):
                                                    # its total: the reader worked the figure out (a cut-off receipt)
     document_ref: Optional[str] = None
     include: bool = False
+    remembered_by: Optional[int] = None   # the memory that coded the row: worked out by matching, never saved
     # Inputs set only by the accountant chat's decisions (never by a person's edit, so not in rows.EDITABLE or
     # RowPatch): a decision can leave a row out of the books, or replace it with another row.
     excluded: bool = False
@@ -198,6 +297,10 @@ class Transaction(BaseModel):
     # invoice showing none. The claim is the person's record of it, so the document rules reclaim it, and the row
     # says a VAT invoice is still wanted.
     vat_from_claim: bool = False
+    # A bank line whose VAT was read from the file's own VAT columns (an accountant's working sheet), not from a
+    # document: the sheet is the accountant's record of it, so the document rules reclaim it and the row says the VAT
+    # invoice is still wanted (the user's ruling, 26 Nov 2026).
+    vat_from_file: bool = False
     # A person entered the row's VAT, or said to reclaim it: the VAT is theirs to vouch for, so the document rules
     # reclaim it whatever the document is (a booking confirmation, a receipt over the limit, a line with no receipt).
     # Set when a person edits the VAT on a page or tells the chat to; never by the reading or the AI's own decision.
@@ -243,8 +346,13 @@ class Transaction(BaseModel):
                                                    # could fairly be on
     presentation: list[Issue] = Field(default_factory=list)   # questions of presentation checks.normalise found:
                                                    # asked or left by the client's materiality (materiality.decide)
-    account_chosen: bool = False                   # a person changed the account from what was read (set as rows
-                                                   # load): a claim note doesn't recode it
+    account_chosen: bool = False                   # a person changed the account from what was read, or set it
+                                                   # (account_set; set as rows load): a claim note doesn't recode
+                                                   # it, nor does a memory
+    # A person set the row's account on a page or in the chat, even to the one it was read as (a line a memory codes
+    # shows the memory's account, so setting it back to the one read is a choice too). Kept on the stored row, set
+    # only by a person's change of the account (ledger.change_row, resolutions.edit_as_told); Revert clears it.
+    account_set: bool = False
     documented_by: Optional[Settlement] = None     # the document behind a row that books instead of it, with no
                                                    # VAT reclaimed: a claim line's bill for more than was claimed,
                                                    # or a bank line's receipt that prints no total (its subtotal)
@@ -427,6 +535,13 @@ class ClientFields(BaseModel):
     # its trade for another (a streaming subscription for a film company).
     nature_of_business: str = ""
     sic_code: str = ""
+    # Companies under the same ownership: money to or from them, or paid on their behalf, is a loan between the two.
+    related_companies: list[str] = Field(default_factory=list)
+
+    @field_validator("related_companies", mode="before")
+    @classmethod
+    def _names(cls, value):
+        return [] if value is None else [str(name).strip() for name in value if str(name or "").strip()]
 
     @field_validator("name", "contact_name", "contact_email", "contact_phone", "company_number", "utr",
                      "vat_number", "paye_reference", "nature_of_business", "sic_code", mode="before")
@@ -440,12 +555,9 @@ class ClientFields(BaseModel):
         return None if value == "" else value
 
 
-class ClosedYear(BaseModel):
+class ClosedYear(ClosedPeriod):
     """A year the accountant closed: locked until reopened, and its balances at its end by account, signed with
-    debits positive, which the next year opens with."""
-    start: dt.date
-    end: dt.date
-    closed_at: str
+    debits positive, which the next year opens with. closed_at is when its books were read to close it."""
     closing: dict[str, Decimal]
     # "document_rules" once the year was closed with the document rules applied; None for a year closed before
     # them, which is still worked out without them (closed is closed).
@@ -457,6 +569,7 @@ class ClosedYear(BaseModel):
 
 class Client(ClientFields):
     id: int
+    memories: list[Memory] = Field(default_factory=list)   # its coding memories, forgotten ones too
     closed_years: list[ClosedYear] = Field(default_factory=list)   # in order, the first year first
     archived: bool = False
     archived_at: Optional[str] = None
@@ -485,6 +598,7 @@ class ClientPatch(BaseModel):
     paye_reference: Optional[str] = None
     nature_of_business: Optional[str] = None
     sic_code: Optional[str] = None
+    related_companies: Optional[list[str]] = None
     archived: Optional[bool] = None
 
     @field_validator("vat_from", mode="before")
@@ -745,7 +859,8 @@ class Decision(DecisionDraft):
 ChangeKind = Literal["upload_read", "upload_removed", "upload_bank_changed", "row_edited", "row_added",
                      "row_removed", "row_linked", "row_included", "rows_apart", "row_reverted", "client_changed",
                      "opening_balances_changed", "question_answered", "decision", "year_reopened", "year_closed",
-                     "decision_undone", "decision_applied", "question_closed", "question_offered"]
+                     "decision_undone", "decision_applied", "question_closed", "question_offered", "memory_made",
+                     "memory_forgotten"]
 
 
 class ChangeDraft(BaseModel):

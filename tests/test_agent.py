@@ -19,7 +19,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 import run_scripted_resolutions as scripted
 from helpers import add_rows, row
-from ledgersync import ledger_book
+from ledgersync import ledger_book, remembering
 from ledgersync.agent import AgentDeps, ChatContext, ChatEvent, build_agent, stream_turn
 from ledgersync.agent.llm import chat_model
 from ledgersync.agent.locks import ClientLocks
@@ -31,7 +31,7 @@ from ledgersync.checks import issue
 from ledgersync.config import Settings
 from ledgersync.errors import ModelUnavailable
 from ledgersync.model_client import ModelClient
-from ledgersync.models import ChangeDraft, ClientFields
+from ledgersync.models import ChangeDraft, ClientFields, MemoryDraft
 from ledgersync.records import AgentRecords
 
 ROOT = Path(__file__).parent.parent
@@ -281,7 +281,8 @@ def test_list_issues_by_family(mongo_store, deps, staples):
     assert [names[r["row_id"]][0] for r in duplicate["rows"]] == ["statement"]
     # (the bank line is also held for its document, which the row now says last)
     assert [i["code"] for i in duplicate["rows"][0]["issues"] if i["code"] != "needs_document"][-1] == "booked_twice"
-    # The bank line is held for its receipt; the sheet line is booked from the receipt, so it isn't held.
+    # The bank line may pay a document already in the books, so it is held until linked (booked, it would count the
+    # cost twice); the sheet line is booked from the receipt, so it isn't held.
     assert [(names[r["row_id"]][0], r["held"]["needs"]) for r in documents["rows"]] == [
         ("statement", "receipt_or_invoice")]
 
@@ -590,7 +591,8 @@ def test_only_a_checked_resolution_can_set_a_date():
 
     tools = make_tools(AgentDeps(store=None, records=None, blobs=None), actor="agent:test")
     assert {t.name for t in tools} == {"get_overview", "list_issues", "list_rows", "get_row", "list_documents", "read_document",
-                                       "resolve_issue", "edit_row", "ask_user", "close_question", "offer_answer",
+                                       "resolve_issue", "edit_row", "remember_coding", "ask_user",
+                                       "close_question", "offer_answer",
                                        "list_questions",
                                        "list_decisions", "list_changes", "get_trial_balance", "get_vat_figures",
                                        "hand_over"}   # the specialists' own: it changes who works, never a row
@@ -737,7 +739,7 @@ def test_a_held_row_is_a_documents_issue_and_never_saved_with_the_row():
 
 
 @pytest.mark.mongo
-def test_a_held_row_is_in_the_documents_family_only(mongo_store, deps, acme):
+def test_a_row_booked_without_its_document_is_in_the_documents_family_only(mongo_store, deps, acme):
     from ledgersync import books
     from ledgersync.agent.tools import _to_look_at
     add_rows(mongo_store, acme, row(date=dt.date(2026, 10, 1), gross=Decimal("300.00"), vat=Decimal("0.00"),
@@ -745,7 +747,7 @@ def test_a_held_row_is_in_the_documents_family_only(mongo_store, deps, acme):
 
     [(held_row, held, families)] = _to_look_at(books.ledger(mongo_store, acme, YEAR))
 
-    assert held is not None and [i.code for i in held_row.issues if i.code == "needs_document"]
+    assert held is None and [i.code for i in held_row.issues if i.code == "document_wanted"]
     assert families == {"documents"}
 
 
@@ -823,8 +825,9 @@ def test_edit_row_changes_a_row_as_the_person_said_and_its_question_goes(mongo_s
     assert next(r for r in mongo_store.rows(staples) if r.id == receipt.id).tx.account_code == to
     made, again = deps.records.decisions(staples)
     assert (made.action, made.status, made.thread_id, made.row_ids) == ("edit_row", "applied", ctx.thread_id, [receipt.id])
-    assert made.before == {str(receipt.id): {"account_code": receipt.tx.account_code}}
-    assert made.after == {str(receipt.id): {"account_code": to}}
+    # The account is the person's from now on (account_set), which an undo takes back with it.
+    assert made.before == {str(receipt.id): {"account_code": receipt.tx.account_code, "account_set": False}}
+    assert made.after == {str(receipt.id): {"account_code": to, "account_set": True}}
     assert again.status == "refused" and "already says that" in again.reason   # asked twice, changed once
     assert receipt.id in deps.records.person_rows(staples)   # the person's own change: a review leaves it to them
     questions.refresh(mongo_store, deps.records, staples, YEAR)
@@ -1173,3 +1176,215 @@ def test_list_questions_keeps_a_closed_years_own_questions_in_its_chat():
         closed_years=[SimpleNamespace(start=year)])), records=SimpleNamespace(questions=lambda *_: [asked]))
     listed = open_questions(deps, ChatContext(client_id=1, thread_id="t", year_start=year))["questions"]
     assert [x["question_id"] for x in listed] == ["q1"]
+
+
+# ─── Remembering a coding on the person's word ─────────────────────────────────
+
+def _trooli(**fields):
+    fields = {"date": dt.date(2026, 10, 19), **fields}
+    return row(gross=Decimal("30.00"), account_code="7600", counterparty="TROOLI LTD",
+               document_type="statement", description="TROOLI LTD monthly", **fields)
+
+
+def _two_trooli_lines(store, client_id) -> tuple[int, int]:
+    add_rows(store, client_id, _trooli(), _trooli(date=dt.date(2026, 11, 19)), year_start=YEAR)
+    first, second = (r.id for r in store.rows(client_id) if r.tx.counterparty == "TROOLI LTD")
+    return first, second
+
+
+@pytest.mark.mongo
+def test_the_agent_remembers_a_coding_the_person_says_to_always_use(mongo_store, deps, acme):
+    first, _ = _two_trooli_lines(mongo_store, acme)
+    args = dict(row_id=first, account_code="7502", reason="The person said always")
+    model = ScriptedChatModel(replies=[call("remember_coding", **args), say("Remembered.")])
+    agent = build_agent(SETTINGS, deps, model=model, checkpointer=InMemorySaver())
+
+    list(stream_turn(agent, context(acme), "Always code TROOLI to Telephone and Internet."))
+
+    [made] = mongo_store.get_client(acme).memories
+    assert (made.how, made.made_by, made.account_code, made.from_row) == ("chat", "user", "7502", first)
+    assert made.direction == "out"   # the row's direction
+    result = json.loads(answered(model, 1)[0].content)
+    assert result["status"] == "remembered" and "1 other line" in result["note"]
+    [change] = [c for c in deps.records.changes(acme) if c.kind == "memory_made"]
+    assert (change.actor, change.in_chat, change.year_start, change.row_ids) == ("user", True, None, [first])
+    assert change.summary == "Remembered in the chat: TROOLI → Telephone and Internet. The person said always"
+
+
+@pytest.mark.mongo
+def test_remember_coding_refuses_what_cant_be_remembered(mongo_store, deps, acme):
+    first, _ = _two_trooli_lines(mongo_store, acme)
+    model = ScriptedChatModel(replies=[
+        call("remember_coding", row_id=first, account_code="9998", reason="Always."), say("Couldn't.")])
+    agent = build_agent(SETTINGS, deps, model=model, checkpointer=InMemorySaver())
+
+    list(stream_turn(agent, context(acme), "Always put it in suspense."))
+
+    result = json.loads(answered(model, 1)[0].content)
+    assert result["status"] == "refused" and result["why"]
+    assert mongo_store.get_client(acme).memories == []
+    assert [c for c in deps.records.changes(acme) if c.kind == "memory_made"] == []
+
+
+@pytest.mark.mongo
+def test_remember_coding_asks_before_replacing_a_memory_and_replaces_only_when_told(mongo_store, deps, acme):
+    first, _ = _two_trooli_lines(mongo_store, acme)
+    mine = lambda to, **more: call("remember_coding", row_id=first, account_code=to, reason="Always.", **more)
+    model = ScriptedChatModel(replies=[mine("7502"), say("Done."),
+                                       mine("7400"), say("Do you want to update the memory, or just this line?")])
+    agent = build_agent(SETTINGS, deps, model=model, checkpointer=InMemorySaver())
+    list(stream_turn(agent, context(acme), "Always code TROOLI to Telephone and Internet."))
+    [old] = mongo_store.get_client(acme).memories
+
+    list(stream_turn(agent, context(acme), "Always code TROOLI to Travel."))   # the model's second call, no replaces
+
+    asked = json.loads(answered(model, 3)[0].content)
+    assert asked["status"] == "ask" and "update the memory" in asked["note"].lower()
+    assert len(mongo_store.get_client(acme).memories) == 1
+
+    model = ScriptedChatModel(replies=[mine("7400", replaces=old.id), say("Updated.")])
+    agent = build_agent(SETTINGS, deps, model=model, checkpointer=InMemorySaver())
+    list(stream_turn(agent, context(acme), "Update the memory."))
+    assert json.loads(answered(model, 1)[0].content)["status"] == "remembered"
+    assert sorted((m.account_code, m.replaces) for m in mongo_store.get_client(acme).memories) == [
+        ("7400", old.id), ("7502", None)]
+
+
+@pytest.mark.mongo
+def test_remember_coding_is_refused_in_a_background_review(mongo_store, deps, acme):
+    first, _ = _two_trooli_lines(mongo_store, acme)
+    model = ScriptedChatModel(replies=[
+        call("remember_coding", row_id=first, account_code="7502", reason="Always."), say("Left it.")])
+    agent = build_agent(SETTINGS, deps, model=model, checkpointer=InMemorySaver())
+
+    list(stream_turn(agent, background(acme), "Review."))
+
+    assert json.loads(answered(model, 1)[0].content)["status"] == "refused"
+    assert mongo_store.get_client(acme).memories == []
+
+
+def test_the_prompt_says_to_remember_only_on_the_persons_word():
+    assert "only when the person says" in SYSTEM_PROMPT and "remember_coding" in SYSTEM_PROMPT
+
+
+def test_the_background_reviewer_cannot_remember_a_coding():
+    from ledgersync.agent.specialists import PROFILES
+    assert "remember_coding" in PROFILES["lead"].tools
+    assert "remember_coding" not in PROFILES["reviewer"].tools
+    assert "remember_coding" not in PROFILES["reviewer"].prompt
+
+
+@pytest.mark.mongo
+def test_just_this_line_in_the_chat_keeps_a_remembered_line_on_the_account_it_was_read_as(mongo_store, deps, acme):
+    # Final review C2: "just this line" is edit_row. On a line a memory codes (7502), setting the account it was read
+    # as (7600) was refused as what the row already says, and had it been saved the memory would have taken it back.
+    from ledgersync import books, undo
+    first, _ = _two_trooli_lines(mongo_store, acme)
+    memory = remembering.make(mongo_store, acme, MemoryDraft(payee="TROOLI LTD", account_code="7502", how="by_hand"))
+
+    def line():
+        found = next(r for r in books.ledger(mongo_store, acme, YEAR).transactions if r.id == first)
+        return found.account_code, found.remembered_by, "remembered" in [i.code for i in found.issues]
+    assert line() == ("7502", memory.id, True)
+    model = ScriptedChatModel(replies=[
+        call("edit_row", row_id=first, change={"account_code": "7600"}, reason="Just this line."), say("Done.")])
+    list(stream_turn(build_agent(SETTINGS, deps, model=model, checkpointer=InMemorySaver()), context(acme),
+                     "Just this line, back to where it was."))
+
+    assert json.loads(answered(model, 1)[0].content)["status"] == "applied"
+    assert line() == ("7600", None, False)
+    # Undone, the line is the memory's again.
+    [made] = [d for d in deps.records.decisions(acme) if d.action == "edit_row"]
+    undo.undo_decision(mongo_store, deps.records, deps.locks, client_id=acme, decision_id=made.id, wait=0)
+    assert line() == ("7502", memory.id, True)
+
+
+@pytest.mark.mongo
+def test_updating_a_memory_in_the_chat_keeps_what_it_matches(mongo_store, deps, acme):
+    # Final review I1: the chat's update was built from the row, so "D SMALLMAN mentioning roof" to 2250, updated to
+    # 2330 with no words, became a memory for all of D SMALLMAN's lines and moved the sale (not roof) from 4000 too.
+    from ledgersync import books
+    line = dict(date=dt.date(2026, 10, 1), direction="in", gross=Decimal("500.00"), account_code="4000",
+                counterparty="D SMALLMAN", document_type="statement")
+    add_rows(mongo_store, acme, row(**line, description="D SMALLMAN , FLAT 3 ROOF"),
+             row(**line, description="D SMALLMAN , FLAT 3 RENT"), year_start=YEAR)
+    roof, sale = (r.id for r in mongo_store.rows(acme))
+    narrow = remembering.make(mongo_store, acme, MemoryDraft(payee="D SMALLMAN", words=("roof",), direction="in",
+                                                            account_code="2250", how="correction", from_row=roof))
+
+    def accounts():
+        return {r.id: r.account_code for r in books.ledger(mongo_store, acme, YEAR).transactions}
+    assert accounts() == {roof: "2250", sale: "4000"}
+    result = remembering.remember_in_chat(mongo_store, deps.records, acme, roof, "2330", replaces=narrow.id)
+
+    assert result["status"] == "remembered" and "0 other lines" in result["note"]
+    updated = mongo_store.get_client(acme).memories[-1]
+    assert (updated.payee, updated.words, updated.direction, updated.account_code, updated.replaces) == (
+        "d smallman", ("roof",), "in", "2330", narrow.id)
+    assert accounts() == {roof: "2330", sale: "4000"}
+    # Words the person gives take the place of the memory's.
+    result = remembering.remember_in_chat(mongo_store, deps.records, acme, roof, "2330", words=["flat"],
+                                          replaces=updated.id)
+    assert result["status"] == "remembered" and "1 other line" in result["note"]
+    assert mongo_store.get_client(acme).memories[-1].words == ("flat",)
+    assert accounts() == {roof: "2330", sale: "2330"}
+
+
+@pytest.mark.mongo
+def test_a_rule_on_words_alone_made_in_the_chat_keeps_the_lines_bank(mongo_store, deps):
+    # In-app test G4: a rule on words alone made from a card's line took the current account's lines too.
+    from ledgersync import books, ledger
+    from ledgersync.models import BankAccount
+    cid = ledger.add_client(mongo_store, ClientFields(
+        name="Card Co Ltd", business_type="limited_company", contact_name="Ann", first_year_end=dt.date(2027, 3, 31),
+        bank_accounts=[BankAccount(name="Current", kind="current", code="1200"),
+                       BankAccount(name="Company Credit Card", kind="credit_card", code="1240")])).id
+    line = dict(date=dt.date(2026, 10, 1), gross=Decimal("60.00"), account_code="7504", document_type="statement")
+    add_rows(mongo_store, cid, row(**line, description="LONGCROFT VAN HIRE"), row(**line, description="LONGCROFT VAN"),
+             year_start=YEAR, bank_account="1240")
+    add_rows(mongo_store, cid, row(**line, description="LONGCROFT RENT"), year_start=YEAR, bank_account="1200")
+    hire, van, rent = (r.id for r in mongo_store.rows(cid))
+    result = remembering.remember_in_chat(mongo_store, deps.records, cid, hire, "2330", words=["longcroft"])
+    assert result["status"] == "remembered" and "1 other line" in result["note"]
+    assert result["summary"] == "Remembered: lines mentioning longcroft on Company Credit Card → Inter-company Loans"
+    made = mongo_store.get_client(cid).memories[-1]
+    assert (made.payee, made.words, made.bank_account) == ("", ("longcroft",), "1240")
+    coded = {r.id: r.account_code for r in books.ledger(mongo_store, cid, YEAR).transactions}
+    assert coded == {hire: "2330", van: "2330", rent: "7504"}
+    # Updated in the chat, it keeps its bank.
+    result = remembering.remember_in_chat(mongo_store, deps.records, cid, van, "2320", replaces=made.id)
+    assert result["status"] == "remembered"
+    assert mongo_store.get_client(cid).memories[-1].bank_account == "1240"
+
+
+@pytest.mark.mongo
+def test_updating_a_memory_for_every_bank_in_the_chat_keeps_it_for_every_bank(mongo_store, deps):
+    # Controller's ruling on the fix report: Update keeps what the memory matched, its bank too, so an old rule on
+    # words alone (no bank: every bank's lines) isn't narrowed to the line's bank and its other lines left behind.
+    from ledgersync import books, ledger
+    from ledgersync.models import BankAccount
+    cid = ledger.add_client(mongo_store, ClientFields(
+        name="Old Rule Ltd", business_type="limited_company", contact_name="Ann", first_year_end=dt.date(2027, 3, 31),
+        bank_accounts=[BankAccount(name="Current", kind="current", code="1200"),
+                       BankAccount(name="Company Credit Card", kind="credit_card", code="1240")])).id
+    line = dict(date=dt.date(2026, 10, 1), gross=Decimal("60.00"), account_code="7504", document_type="statement")
+    add_rows(mongo_store, cid, row(**line, description="LONGCROFT VAN HIRE"), year_start=YEAR, bank_account="1240")
+    add_rows(mongo_store, cid, row(**line, description="LONGCROFT RENT"), year_start=YEAR, bank_account="1200")
+    hire, rent = (r.id for r in mongo_store.rows(cid))
+    old = mongo_store.add_memory(cid, MemoryDraft(words=("longcroft",), account_code="2330", how="by_hand"))
+    result = remembering.remember_in_chat(mongo_store, deps.records, cid, hire, "2320", replaces=old.id)
+    assert result["status"] == "remembered" and "1 other line" in result["note"]
+    assert mongo_store.get_client(cid).memories[-1].bank_account is None
+    coded = {r.id: r.account_code for r in books.ledger(mongo_store, cid, YEAR).transactions}
+    assert coded == {hire: "2320", rent: "2320"}
+
+
+@pytest.mark.mongo
+def test_remember_coding_replaces_only_the_memory_that_codes_the_line(mongo_store, deps, acme):
+    first, second = _two_trooli_lines(mongo_store, acme)
+    unrelated = remembering.make(mongo_store, acme, MemoryDraft(payee="Other Supplier Co", account_code="7400",
+                                                                how="by_hand"))
+    result = remembering.remember_in_chat(mongo_store, deps.records, acme, first, "7502", replaces=unrelated.id)
+    assert result["status"] == "refused" and "codes this line" in result["why"]
+    assert [m.id for m in mongo_store.get_client(acme).memories] == [unrelated.id]
+    assert mongo_store.get_client(acme).memories[0].forgotten_at is None

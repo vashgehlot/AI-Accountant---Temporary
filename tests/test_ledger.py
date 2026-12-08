@@ -10,7 +10,8 @@ from ledgersync import books, ledger, posting
 from ledgersync.checks import booked, issue
 from ledgersync.errors import ClientArchived, InvalidInput
 from ledgersync.ledger import assign_codes
-from ledgersync.models import BankAccount, Client, ClientFields, ClientPatch, ManualUpload, RowPatch, Transaction
+from ledgersync.models import (BankAccount, Client, ClientFields, ClientPatch, ClosedPeriod, ClosedYear, ManualUpload,
+                               MemoryDraft, RowPatch, Transaction)
 
 CUBE = ClientFields(name="Business Cube Ltd", business_type="limited_company", contact_name="Jenny Clarke",
                     first_year_end=dt.date(2027, 3, 31))
@@ -220,9 +221,9 @@ def test_fixing_a_misread_amount_clears_the_statement_gap(store):
                                                    row(**line, gross="30.00", balance="900.00", document_ref="l2")])
     second = store.rows(client.id)[1].id
     built = ledger.change_row(store, client.id, second, RowPatch(gross="80.00"))
-    # (an £80 bank line with no document is held, which the row says; the statement gap is what clears)
+    # (an £80 bank line with no document wants one, which the row says; the statement gap is what clears)
     assert (built.uploads[0].statement.status, [i.code for i in built.transactions[1].issues]) == (
-        "ok", ["needs_document"])
+        "ok", ["document_wanted"])
 
 
 def test_an_archived_clients_rows_cannot_change(store):
@@ -419,6 +420,40 @@ def test_a_clients_settings_name_its_owners():
     assert (settings.owners, settings.owner_names) == ((0, 1), ("Hannah Finch", "Omar Kestrel"))
 
 
+def test_a_clients_settings_hold_the_account_numbers_its_accounts_names_hold():
+    # Green Courier's: a bank line naming one of them is money moving to that account (matching._named_accounts).
+    accounts = [BankAccount(code="1200", name="NatWest current 40332209", kind="current"),
+                BankAccount(code="1202", name="RBS invoice finance (Facflow)", kind="current"),
+                BankAccount(code="1210", name="NatWest reserve 16600193", kind="savings"),
+                BankAccount(code="1201", name="Tide current account ****5333", kind="current")]
+    client = Client(**CUBE.model_dump(exclude={"bank_accounts"}), bank_accounts=accounts, id=1, created_at="",
+                    updated_at="")
+    assert ledger.settings_for(client).bank_numbers == {"1200": ("40332209",), "1210": ("16600193",)}
+
+
+def test_an_account_number_is_eight_digits_not_the_sort_code():
+    # UK account numbers are 8 digits: the sort code a name holds (504110) names no account.
+    accounts = [BankAccount(code="1200", name="NatWest 504110 40332209", kind="current"),
+                BankAccount(code="1201", name="Tide 040605 123456789", kind="current")]
+    client = Client(**CUBE.model_dump(exclude={"bank_accounts"}), bank_accounts=accounts, id=1, created_at="",
+                    updated_at="")
+    assert ledger.settings_for(client).bank_numbers == {"1200": ("40332209",)}
+
+
+def test_a_clients_settings_hold_its_first_year():
+    # What was owed when the first year began is paid in it (matching._first_payments).
+    client = Client(**CUBE.model_dump(), id=1, created_at="", updated_at="")
+    settings = ledger.settings_for(client)
+    assert (settings.books_start, settings.first_year_end) == (dt.date(2026, 4, 1), dt.date(2027, 3, 31))
+
+
+def test_a_clients_settings_hold_its_accounts_names():
+    # A payment to a card whose statement shows no repayment is a transfer only when it names the card (matching).
+    client = Client(**CUBE.model_dump(exclude={"bank_accounts"}), id=1, created_at="", updated_at="",
+                    bank_accounts=[MAIN, AMEX.model_copy(update={"code": "1240"})])
+    assert ledger.settings_for(client).bank_names == {"1200": "Barclays current", "1240": "Amex card"}
+
+
 def test_new_accounts_get_the_next_free_code_of_their_kind():
     got = assign_codes([BankAccount(name="Main", kind="current", code="1200"), BankAccount(name="Second", kind="current"),
                         BankAccount(name="Amex", kind="credit_card")], kept=[])
@@ -514,3 +549,19 @@ def test_a_client_with_two_accounts_is_offered_both_in_edits(store):
         row(document_type="statement", bank_account="1210")])).transactions
     for code in ("1200", "1210"):
         assert ledger.change_row(store, client.id, line.id, RowPatch(account_code=code)).transactions[0].account_code == code
+
+
+def test_settings_carry_every_memory_and_each_closed_years_days_and_when_it_closed(store):
+    # Final review C1: a closed year's lines are coded by the memories in force when it closed, forgotten since or
+    # not, so the settings carry them all, and each closed year's days and closing time.
+    client = store.create_client(CUBE)
+    assert ledger.settings_for(store.get_client(client.id)).closed_years == ()
+    kept = store.add_memory(client.id, MemoryDraft(payee="BT", account_code="7502", made_by="sam", how="chat"))
+    gone = store.add_memory(client.id, MemoryDraft(payee="Shell", account_code="7300", made_by="sam", how="chat"))
+    forgotten = store.forget_memory(client.id, gone.id)
+    store.close_year(client.id, ClosedYear(start=YEAR, end=dt.date(2027, 3, 31), closed_at="2027-04-30T00:00:00",
+                                           closing={}))
+    settings = ledger.settings_for(store.get_client(client.id))
+    assert settings.memories == (kept, forgotten)
+    assert settings.closed_years == (ClosedPeriod(start=YEAR, end=dt.date(2027, 3, 31),
+                                                  closed_at="2027-04-30T00:00:00"),)
